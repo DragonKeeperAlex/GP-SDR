@@ -28,14 +28,30 @@
 <label for="bands">Ranges or individual channels · MHz</label>
 <textarea required id="bands" rows="5" spellcheck="false" placeholder="144–148&#10;162.4&#10;450–470"></textarea>
 <small>One per line. Up to 8 ranges or 256 individual channels.</small>
+<label for="strategy">Scan mode</label>
+<select id="strategy"><option value="fast">Fast discovery</option><option value="hold">Hold on signal</option><option value="">Identify and record</option></select>
+<div id="holdBox" hidden><label for="hold">Maximum hold · seconds</label><input id="hold" type="number" min="1" max="300" required value="15"></div>
+<small id="modeHint"></small>
+<label for="decoder">Decoder</label>
+<select id="decoder">
+<option value="">Automatic</option>
+<option value="ft8">FT8 · timed HackRF listen</option>
+<option value="direwolf">APRS / AX.25 · Dire Wolf</option>
+<option value="acarsdec">ACARS</option>
+<option value="multimon-ng">Multimon · paging / AFSK</option>
+<option value="ais">AIS</option>
+<option value="rtl-433">ISM · rtl_433</option>
+<option value="dump1090">ADS-B · dump1090</option>
+</select>
+<small id="timing" hidden>Enter one USB dial frequency. Uses 8 MS/s and listens for a full 15-second UTC slot.</small>
 <div class="pair">
 <div><label for="step">Step · kHz</label><input required type="number" min="0.001" step="0.001" id="step" value="12.5"></div>
-<div><label for="dwell">Dwell · ms</label><input required type="number" min="100" max="5000" id="dwell" value="250"></div>
+<div><label for="dwell">Dwell · ms</label><input required type="number" min="20" max="5000" id="dwell" value="40"></div>
 </div>
 <details><summary>Capture settings</summary>
 <label for="width">Sample rate</label>
-<select id="width"><option value="0">Automatic</option><option value="2400000">2.4 MS/s</option><option value="8000000">8 MS/s</option><option value="16000000">16 MS/s</option></select>
-<label for="batch">Channels per capture · maximum</label><input required id="batch" min="1" max="128" type="number" value="128">
+<select id="width"><option value="0">Automatic</option><option value="2400000">2.4 MS/s</option><option value="8000000">8 MS/s</option><option value="16000000">16 MS/s</option><option value="18000000">18 MS/s</option><option value="20000000">20 MS/s</option><option value="32000000">32 MS/s</option></select>
+<label for="batch">Channels per capture · maximum</label><input required id="batch" min="1" max="4096" type="number" value="4096">
 <label for="margin">Noise margin · dB</label><input id="margin" type="number" min="3" max="30" placeholder="Automatic">
 <label class="check"><input id="resume" type="checkbox"> Resume active scan after restart</label>
 </details>

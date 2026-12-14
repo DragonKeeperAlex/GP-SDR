@@ -54,6 +54,7 @@ type mapperCaptureCoverage struct {
 }
 
 type mapperCaptureStatus struct {
+	Rate          int          `json:"sampleRateHz"`
 	Outcome       string       `json:"outcome"`
 	SampleSeconds float64      `json:"sampleSeconds"`
 	Timing        string       `json:"timing"`
@@ -383,7 +384,7 @@ func (r *Runtime) saveMapperQuietChecks(run *mapperRunContext, observations []Ma
 	saved := r.mapper.saveMapperObservations(observations)
 	coverage := run.Capture.Coverage
 	for _, ob := range observations[:saved] {
-		coverage.Channels = append(coverage.Channels, mapperChannelCoverage{FrequencyHz: ob.FrequencyHz, BandwidthHz: ob.BandwidthHz})
+		coverage.Channels = append(coverage.Channels, mapperChannelCoverage{FrequencyHz: ob.FrequencyHz, BandwidthHz: ob.BandwidthHz, Active: ob.Active})
 	}
 	if saved < len(observations) {
 		return r.captureFailure(run, r.mapper.recoveryError())
@@ -397,7 +398,7 @@ func (r *Runtime) commitMapperCoverage(run *mapperRunContext, spec CaptureSpec, 
 		return err
 	}
 	status := &mapperCaptureStatus{
-		Outcome: capture.Coverage.Outcome, SampleSeconds: capture.SampleSeconds, Timing: capture.Coverage.Timing,
+		Rate: spec.SampleRateHz, Outcome: capture.Coverage.Outcome, SampleSeconds: capture.SampleSeconds, Timing: capture.Coverage.Timing,
 		ReceivedAt: capture.ReceivedAt, Evaluated: evaluatedBands(capture.Coverage.Channels), BatchSeconds: cost.Seconds(),
 	}
 	r.mapper.mu.Lock()

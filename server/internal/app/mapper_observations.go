@@ -254,8 +254,13 @@ func (m *MapperManager) initializeObservationSchema(dataDirectory string) {
 // before sealing the old journal. An interruption before rename replays the
 // same journal against the saved per-record high water marks.
 func (m *MapperManager) rotateStationJournal() error {
+	compact := os.Getenv("GPSDR_STATION_COMPRESS") == "1"
 	m.mu.RLock()
-	due := m.observationLimitBytes > 0 && m.observationBytes >= m.observationLimitBytes*9/10
+	threshold := m.observationLimitBytes * 9 / 10
+	if compact {
+		threshold = min(threshold, 64<<20)
+	}
+	due := m.observationLimitBytes > 0 && m.observationBytes >= threshold
 	m.mu.RUnlock()
 	if !due {
 		return nil
@@ -267,7 +272,7 @@ func (m *MapperManager) rotateStationJournal() error {
 	defer m.jobsPersistMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.observationBytes < m.observationLimitBytes*9/10 {
+	if m.observationBytes < threshold {
 		return nil
 	}
 	if len(m.loadErrors) != 0 {
@@ -326,5 +331,11 @@ func (m *MapperManager) rotateStationJournal() error {
 	if err = sealed.Sync(); err != nil {
 		return err
 	}
-	return dir.Sync()
+	if err = dir.Sync(); err != nil {
+		return err
+	}
+	if compact {
+		queueStationCompression(filepath.Join(archive, filepath.Base(m.observationsPath)))
+	}
+	return nil
 }

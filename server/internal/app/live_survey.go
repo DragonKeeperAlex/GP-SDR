@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -35,6 +36,7 @@ const (
 )
 
 type mapperRunContext struct {
+	Stream              *stationStream
 	Failure             error
 	ReceiverSession     string
 	PreviousCapture     *CaptureInterval
@@ -180,7 +182,7 @@ func maximumCaptureRate(device SDRDevice) int {
 }
 
 func selectableCaptureRates() []int {
-	return []int{1_000_000, 2_000_000, 2_400_000, 3_200_000, 4_000_000, 5_000_000, 8_000_000, 10_000_000, 12_000_000, 16_000_000, 20_000_000, 24_000_000, 30_720_000, 40_000_000, 50_000_000, 61_440_000}
+	return []int{1_000_000, 2_000_000, 2_400_000, 3_200_000, 4_000_000, 5_000_000, 8_000_000, 10_000_000, 12_000_000, 16_000_000, 18_000_000, 20_000_000, 24_000_000, 30_720_000, 32_000_000, 40_000_000, 50_000_000, 61_440_000}
 }
 
 func surveyCaptureSpec(device SDRDevice, target surveyTarget, sampleRate int) CaptureSpec {
@@ -202,6 +204,14 @@ func surveyCaptureSpec(device SDRDevice, target surveyTarget, sampleRate int) Ca
 }
 
 func mapperBatchSampleRate(device SDRDevice, config MapperConfig, targets []surveyTarget) int {
+	if config.ScanStrategy != "" && config.SampleRateHz == 0 && os.Getenv("GPSDR_STATION_WIDE") == "1" {
+		if device.Kind == "HackRF" && maximumCaptureRate(device) >= 18_000_000 {
+			return 18_000_000
+		}
+		if stationTezuka(device) && maximumCaptureRate(device) >= 32_000_000 {
+			return 32_000_000
+		}
+	}
 	automatic := 1_000_000
 	for _, target := range targets {
 		if candidate := liveSampleRate(device, target); candidate > automatic {
@@ -231,12 +241,21 @@ func mapperJobTargetBatches(job MapperJob, device SDRDevice, targets []surveyTar
 	if limit == 0 {
 		limit = defaultMapperConcurrentChannels(job.Config.Mode)
 	}
-	limit = maxInt(1, minInt(1024, limit))
+	limit = maxInt(1, minInt(mapperChannelLimit(job.Config), limit))
 	ordered := append([]surveyTarget(nil), targets...)
 	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].FrequencyHz < ordered[j].FrequencyHz })
 	batches := make([]surveyTargetBatch, 0, (len(ordered)+limit-1)/limit)
 	for len(ordered) > 0 {
 		count := 1
+		if job.Config.ScanStrategy != "" {
+			// Fixed-rate windows grow monotonically with their outer bounds.
+			rate := mapperBatchSampleRate(device, job.Config, ordered[:1])
+			if job.Config.SampleRateHz != 0 || rate >= 16_000_000 {
+				count = max(1, sort.Search(min(limit, len(ordered)), func(i int) bool {
+					return !mapperTargetsFitSampleWindow(ordered[:i+1], rate)
+				}))
+			}
+		}
 		for count < len(ordered) && count < limit {
 			candidate := ordered[:count+1]
 			rate := mapperBatchSampleRate(device, job.Config, candidate)
@@ -267,23 +286,37 @@ func mapperBatchCaptureSpec(device SDRDevice, batch surveyTargetBatch) (CaptureS
 	}
 	halfUsable := float64(batch.SampleRate) * .42
 	lowerCenter, upperCenter := maximum-halfUsable, minimum+halfUsable
+	lowerCenter = max(lowerCenter, device.FrequencyMinimumHz)
+	if device.FrequencyMaximumHz > 0 {
+		upperCenter = min(upperCenter, device.FrequencyMaximumHz)
+	}
 	if lowerCenter > upperCenter {
 		return CaptureSpec{}, false
 	}
 	clampCenter := func(value float64) float64 { return math.Max(lowerCenter, math.Min(upperCenter, value)) }
 	midpoint := (minimum + maximum) / 2
-	candidates := []float64{lowerCenter, upperCenter, midpoint, clampCenter(midpoint - float64(batch.SampleRate)*.12), clampCenter(midpoint + float64(batch.SampleRate)*.12)}
+	candidates := []float64{lowerCenter, upperCenter, midpoint, clampCenter(maximum + float64(batch.SampleRate)/8), clampCenter(minimum - float64(batch.SampleRate)/8)}
 	for _, target := range batch.Targets {
 		guard := math.Max(50_000, target.BandwidthHz*2.5)
 		candidates = append(candidates, clampCenter(target.FrequencyHz-guard), clampCenter(target.FrequencyHz+guard))
 	}
+	// Keep narrow lists away from the passband edge. Moving farther
+	// than the DC guard provides no benefit on a sparsely occupied window.
 	center, bestDistance := midpoint, -1.0
+	guardDistance := max(50000.0, float64(batch.SampleRate)/8)
+	sorted := sort.SliceIsSorted(batch.Targets, func(i, j int) bool { return batch.Targets[i].FrequencyHz < batch.Targets[j].FrequencyHz })
 	for _, candidate := range candidates {
 		nearest := math.MaxFloat64
-		for _, target := range batch.Targets {
+		nearby := batch.Targets
+		if sorted {
+			j := sort.Search(len(nearby), func(j int) bool { return nearby[j].FrequencyHz >= candidate })
+			nearby = nearby[max(0, j-1):min(len(nearby), j+1)]
+		}
+		for _, target := range nearby {
 			nearest = math.Min(nearest, math.Abs(candidate-target.FrequencyHz))
 		}
-		if nearest > bestDistance {
+		nearest = min(nearest, guardDistance)
+		if nearest > bestDistance || (nearest == bestDistance && math.Abs(candidate-midpoint) < math.Abs(center-midpoint)) {
 			center, bestDistance = candidate, nearest
 		}
 	}
@@ -833,6 +866,9 @@ func (r *Runtime) processSurveyBatch(stop <-chan struct{}, profile ScanProfile, 
 	}
 	batchStart := clock()
 	capture := captureWindow
+	if mapperRun != nil && mapperRun.Stream != nil {
+		capture = mapperRun.Stream.capture
+	}
 	if r.mapperCapture != nil {
 		capture = r.mapperCapture
 	}
@@ -912,7 +948,12 @@ func (r *Runtime) processSurveyBatch(stop <-chan struct{}, profile ScanProfile, 
 		bandwidth := surveyDetectorBandwidth(target, spec.SampleRateHz)
 		definitions = append(definitions, ChannelDefinition{ID: fmt.Sprintf("mapper-%d", index), FrequencyHz: target.FrequencyHz, BandwidthHz: bandwidth})
 	}
-	levels, spectrumErr := MeasureChannelSpectrum(data, format, spec.SampleRateHz, float64(spec.CenterFrequencyHz), definitions)
+	measure := MeasureChannelSpectrum
+	quick := mapperRun != nil && mapperRun.NativeSchedule && mapperRun.Config.ScanStrategy != ""
+	if quick {
+		measure = stationSpectrum
+	}
+	levels, spectrumErr := measure(data, format, spec.SampleRateHz, float64(spec.CenterFrequencyHz), definitions)
 	keepRunning := true
 	if mapperRun != nil && inputWarning != "" {
 		spectrumErr = errors.New(inputWarning)
@@ -941,12 +982,17 @@ func (r *Runtime) processSurveyBatch(stop <-chan struct{}, profile ScanProfile, 
 			if peakAdjusted := level.PeakDB - 12; peakAdjusted > level.SignalDB {
 				level.SignalDB = peakAdjusted
 			}
-			if quiet != nil && measured && level.SignalDB-level.NoiseDB < surveyPreliminaryMarginDB {
+			if quick && !measured {
+				keepRunning = r.captureFailure(mapperRun, errors.New("channel outside measured spectrum"))
+				break
+			}
+			if quiet != nil && measured && (quick || level.SignalDB-level.NoiseDB < surveyPreliminaryMarginDB) {
+				active := quick && level.SignalDB-level.NoiseDB >= mapperDetectionMargin(mapperRun.Config, level, SignalIntelligence{})
 				r.clearRuntimeError()
 				r.updateMixerActivity(target.FrequencyHz, 0, false)
 				capture := &mapperRun.Capture
 				quiet = append(quiet, newMapperObservation(mapperRun.JobID, device.ID, mapperRun.Config,
-					target.FrequencyHz, false, level.SignalDB, level.NoiseDB, "", "", "", "", capture,
+					target.FrequencyHz, active, level.SignalDB, level.NoiseDB, "", "", "", "", capture,
 					surveyDetectorBandwidth(target, capture.SampleRateHz)))
 				if len(quiet) == cap(quiet) && !flushQuiet() {
 					keepRunning = false

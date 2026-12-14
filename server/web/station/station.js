@@ -3,6 +3,7 @@ const byId = id => document.getElementById(id);
 const mhz = hz => String(hz / 1e6);
 const timestamp = value => value && !value.startsWith('0001') ? new Date(value).toLocaleString() : '—';
 const pageSize = 25;
+let original = {};
 let devices = [], editing = '', offset = 0, token = '', selectedAudio = '';
 let previewRevision = 0, resultRevision = 0, refreshing = false;
 function element(tag, text, style = '') {
@@ -60,9 +61,14 @@ function formatRange(range) {
   return mhz(range.startHz) + '–' + mhz(range.endHz);
 }
 function jobInput() {
+  const strategy = byId('strategy').value;
+  const decoder = strategy ? '' : byId('decoder').value;
   const margin = Number(byId('margin').value);
   return {id: editing, name: byId('name').value.trim(), config: {
-    mode:'discovery', ranges:ranges(), deviceID:byId('device').value,
+    ...original, scanStrategy:strategy, maxHoldSeconds:strategy === 'hold' ? Number(byId('hold').value) : 0,
+    mode:'discovery', timedFT8:decoder === 'ft8', preferredDecoder:decoder === 'ft8' ? '' : decoder,
+    preferredMode:decoder === 'acarsdec' ? 'am' : ['direwolf','multimon-ng'].includes(decoder) ? 'nfm' : 'auto',
+    detectionBandwidthHz:decoder === 'acarsdec' ? 25000 : !original.preferredDecoder ? original.detectionBandwidthHz || 0 : 0, ranges:ranges(), deviceID:byId('device').value,
     dwellMilliseconds:Number(byId('dwell').value), concurrentChannels:Number(byId('batch').value),
     sampleRateHz:Number(byId('width').value), sensitivity:margin ? 'manual' : 'auto',
     noiseMarginDB:margin, resumeOnRestart:byId('resume').checked,
@@ -76,6 +82,17 @@ async function preview(job) {
 }
 let previewTimer;
 function updatePreview() {
+  const strategy = byId('strategy').value;
+  const timed = !strategy && byId('decoder').value === 'ft8';
+  byId('decoder').disabled = Boolean(strategy);
+  byId('holdBox').hidden = byId('hold').disabled = strategy !== 'hold';
+  byId('modeHint').textContent = strategy === 'fast' ? 'Log power and hits across every window. Skip audio and decoding for speed.' :
+    strategy === 'hold' ? 'Recheck the whole window until the first active channel clears or time runs out. Logs power and hits.' :
+    'Save evidence and try decoders on active channels.';
+  byId('dwell').min = strategy ? 20 : 100;
+  byId('batch').max = strategy ? 4096 : 128;
+  byId('timing').hidden = !timed;
+  for (const field of ['dwell','batch','width','margin','step']) byId(field).disabled = timed;
   const revision = ++previewRevision;
   clearTimeout(previewTimer);
   byId('preview').textContent = '';
@@ -87,7 +104,7 @@ function updatePreview() {
       const plan = await preview(jobInput());
       if (revision !== previewRevision) return;
       const batches = plan.captureWindows;
-      byId('preview').textContent = plan.totalTargets.toLocaleString() + ' frequencies · ' + batches.toLocaleString() + ' capture windows';
+      byId('preview').textContent = plan.totalTargets.toLocaleString() + ' frequencies · ' + batches.toLocaleString() + ' capture windows · up to ' + plan.sampleRateHz/1e6 + ' MS/s';
     } catch (error) {
       if (revision === previewRevision) byId('preview').textContent = error.message;
     }
@@ -105,8 +122,16 @@ function showDevices(list) {
   if (options.some(o => o.value === previous && !o.disabled)) byId('device').value = previous;
   updatePreview();
 }
-byId('editor').oninput = updatePreview;
+byId('editor').oninput = event => {
+  if (event.target.id === 'strategy') {
+    const quick = Boolean(event.target.value);
+    byId('batch').value = quick ? 4096 : 128;
+    if (!quick && Number(byId('dwell').value) < 100) byId('dwell').value = 250;
+  }
+  updatePreview();
+};
 byId('editor').onreset = () => {
+  original = {};
   editing = '';
   byId('title').textContent = 'New scan';
   byId('cancelEdit').hidden = true;
@@ -132,11 +157,15 @@ byId('editor').onsubmit = event => {
 };
 function edit(job) {
   const cfg = job.config;
+  original = cfg;
+  byId('strategy').value = cfg.scanStrategy || '';
+  byId('hold').value = cfg.maxHoldSeconds || 15;
   editing = job.id;
   byId('title').textContent = 'Edit scan';
   byId('cancelEdit').hidden = false;
   byId('name').value = job.name;
   byId('device').value = cfg.deviceID;
+  byId('decoder').value = cfg.timedFT8 ? 'ft8' : cfg.preferredDecoder || '';
   byId('bands').value = cfg.ranges.map(formatRange).join('\n');
   byId('step').value = cfg.ranges[0].stepHz / 1000;
   byId('dwell').value = cfg.dwellMilliseconds;
@@ -150,6 +179,35 @@ function edit(job) {
   updatePreview();
   byId('name').focus();
 }
+function progressText(p, active) {
+  const stats = [p.passesCompleted + ' passes',p.checksCompleted.toLocaleString() + ' checks'];
+  if (active && p.currentLabel?.startsWith('Holding')) stats.push(p.currentLabel);
+  else if (active && p.currentFrequencyHz) stats.push(mhz(p.currentFrequencyHz) + ' MHz');
+  if (p.hostRevisitSeconds) stats.push('Last revisit ' + p.hostRevisitSeconds.toFixed(1) + ' s');
+  return stats.join(' · ');
+}
+
+// The slower log refresh can miss a short hold. Update just the status
+// text so controls and open range details keep their focus.
+let pollingHold = false;
+setInterval(async () => {
+  if (pollingHold || refreshing || document.hidden || !byId('login').hidden) return;
+  const lines = document.querySelectorAll('[data-hold-job]');
+  if (!lines.length) return;
+  pollingHold = true;
+  try {
+    const jobs = await api('mapper/jobs');
+    for (const line of lines) {
+      const job = jobs?.find(j => j.id === line.dataset.holdJob);
+      if (job?.state === 'running') line.textContent = progressText(job.progress, true);
+    }
+  } catch {
+    // The full refresh handles connection errors.
+  } finally {
+    pollingHold = false;
+  }
+}, 500);
+
 function showJobs(jobs, forcing) {
   const filter = byId('filter');
   const selected = filter.value;
@@ -173,7 +231,7 @@ function showJobs(jobs, forcing) {
     const radio = devices.find(d => d.id === cfg.deviceID);
     const active = job.state === 'running' || job.state === 'stopping';
     heading.append(element('h3',job.name), element('span', job.state, job.state));
-    card.append(heading,element('small',(radio?.name || cfg.deviceID) + ' · ' + cfg.dwellMilliseconds + ' ms'));
+    card.append(heading,element('small',(radio?.name || cfg.deviceID) + ' · ' + (cfg.timedFT8 ? 'FT8 · 15 s UTC slots' : (cfg.scanStrategy === 'fast' ? 'Fast discovery' : cfg.scanStrategy === 'hold' ? 'Hold ≤ ' + cfg.maxHoldSeconds + ' s' : 'Identify') + ' · ' + cfg.dwellMilliseconds + ' ms' + (cfg.preferredDecoder ? ' · ' + cfg.preferredDecoder : ''))));
     const segments = cfg.ranges || [cfg];
     const details = element('details','');
     details.dataset.job = job.id;
@@ -187,11 +245,10 @@ function showJobs(jobs, forcing) {
     });
     card.append(details);
     if (active || p.startedAt) {
-      const stats = [p.passesCompleted + ' passes',p.checksCompleted.toLocaleString() + ' checks'];
-      if (active && p.currentFrequencyHz) stats.push(mhz(p.currentFrequencyHz) + ' MHz');
-      if (p.hostRevisitSeconds) stats.push('Last revisit ' + p.hostRevisitSeconds.toFixed(1) + ' s');
-      card.append(element('div', stats.join(' · '),'freq'));
-      if (p.captureCoverage) card.append(element('small',p.captureCoverage.outcome + ' · ' + timestamp(p.captureCoverage.receivedAt)));
+      const line = element('div', progressText(p, active),'freq');
+      if (active && cfg.scanStrategy === 'hold') line.dataset.holdJob = job.id;
+      card.append(line);
+      if (p.captureCoverage) card.append(element('small',p.captureCoverage.outcome + (p.captureCoverage.sampleRateHz ? ' · ' + p.captureCoverage.sampleRateHz/1e6 + ' MS/s' : '') + ' · ' + timestamp(p.captureCoverage.receivedAt)));
     }
     if (job.lastError) card.append(element('p',job.lastError,'bad'));
     const actions = element('div','','actions');
@@ -288,7 +345,7 @@ byId('refresh').onclick = () => action(async () => {
 });
 async function health() {
   const [ai,disk,analysis] = await Promise.all([api('local-ai'),api('storage'),api('analysis')]);
-  byId('compute').textContent = 'PC inference · ' + (ai.home.state || 'off') + ' · ' + ai.liveAnalysis.modelSuccess + ' live results · ' + analysis.pending + ' pending';
+  byId('compute').textContent = 'PC inference · ' + (ai.home.state || 'off') + ' · ' + ai.liveAnalysis.modelSuccess + ' live results · ' + (analysis.pending + (ai.remoteQueue?.pending || 0) + (ai.remoteQueue?.retry || 0)) + ' pending';
   byId('compute').title = ai.home.note;
   byId('storage').textContent = (disk.totalBytes/1e9).toFixed(2)+' GB used';
 }

@@ -705,3 +705,10 @@ evidence, not sustained lock or voice acceptance. Desktop 1440x900 and touch
 1280x800 render the configured path budget and recovery guidance without page
 horizontal overflow. Temporary viewport overrides were reset; browser listening
 remained off. All original groups remain subject to the completion ledger.
+
+## Mapper station branch evidence, 2026-12-14
+
+See the [isolated receive trial](MAPPER_STATION.md) for measured dual-radio
+discovery, timed hold release, FT8 decoding and journal rollover. Extended
+operation, receiver recovery, power loss and passband calibration remain open.
+No broader release acceptance changes.

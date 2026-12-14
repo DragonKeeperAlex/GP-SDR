@@ -305,6 +305,10 @@ func (r *Runtime) processDeferredGroup(events []TransmissionEvent, stop <-chan s
 			continue
 		}
 		state := "error"
+		var deferred deferredModelError
+		if errors.As(err, &deferred) && r.deepQueue.hasLiveJob(event.ID) {
+			state = waitingForModel
+		}
 		if errors.Is(err, context.Canceled) {
 			state, err = "pending", errors.New("Interrupted; input preserved")
 		}
@@ -314,9 +318,19 @@ func (r *Runtime) processDeferredGroup(events []TransmissionEvent, stop <-chan s
 		if !committed || state == "pending" {
 			return
 		}
-		r.analysisFailure(event, err)
+		if state != waitingForModel {
+			r.analysisFailure(event, err)
+		}
 	}
-	combineErr := r.combineDeferredGroup(successful, stop)
+	// Live overflow has already requested an individual result per event.
+	// Repeating a group request can turn a saved result into a guard error.
+	var stored []TransmissionEvent
+	for _, event := range successful {
+		if event.AnalysisPolicy != "live" {
+			stored = append(stored, event)
+		}
+	}
+	combineErr := r.combineDeferredGroup(stored, stop)
 	if errors.Is(combineErr, context.Canceled) {
 		return
 	}
@@ -603,7 +617,7 @@ func (r *Runtime) analyzeStoredEvent(event TransmissionEvent, stop <-chan struct
 					remoteEnabled := r.localAI.config.RemoteEnabled
 					r.localAI.mu.RUnlock()
 					if ctx.Err() == nil && remoteEnabled && r.deepQueue != nil {
-						if _, _, queueErr := r.deepQueue.Enqueue(current); queueErr == nil {
+						if _, _, queueErr := r.deepQueue.enqueue(current, current.AnalysisPolicy == "live"); queueErr == nil {
 							go r.ProcessDeepAnalysis(context.Background(), 1)
 						}
 					}

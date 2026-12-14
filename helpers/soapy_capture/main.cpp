@@ -1,11 +1,13 @@
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -27,31 +29,52 @@ struct SoapySDRKwargs;
 
 namespace {
 constexpr int soapyRx = 1;
-constexpr int soapyTx = 0;
 constexpr int soapyTimeout = -1;
-constexpr const char *soapyCF32 = "CF32";
 constexpr const char *soapyCS16 = "CS16";
+constexpr const char *soapyCS8 = "CS8";
 std::atomic<bool> running{true};
 
 void stop(int) { running = false; }
 
-std::string valueFor(int argc, char **argv, const std::string &name) {
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::string(argv[i]) == name) return argv[i + 1];
+std::map<std::string, std::string> parseOptions(int argc, char **argv) {
+    std::map<std::string, std::string> options{
+        {"--device", {}}, {"--frequency", {}}, {"--rate", {}}, {"--gain", {}},
+        {"--agc", {}}, {"--bandwidth", {}}, {"--ppm", {}}, {"--windows", {}},
+    };
+    for (int i = 1; i < argc; i += 2) {
+        const std::string name = argv[i];
+        const auto option = options.find(name);
+        if (option == options.end()) throw std::runtime_error("unknown option " + name);
+        if (!option->second.empty()) throw std::runtime_error("duplicate option " + name);
+        if (i + 1 == argc) throw std::runtime_error("missing value for " + name);
+        const std::string value = argv[i + 1];
+        if (value.empty() || value.rfind("--", 0) == 0) {
+            throw std::runtime_error("missing value for " + name);
+        }
+        option->second = value;
     }
-    throw std::runtime_error("missing " + name);
+
+    for (const char *name : {"--device", "--frequency", "--rate"}) {
+        if (options.at(name).empty()) throw std::runtime_error(std::string("missing ") + name);
+    }
+    const auto &device = options.at("--device");
+    if (device.front() == '-' || device.find_first_not_of(" \t\r\n") == std::string::npos) {
+        throw std::runtime_error("invalid value for --device");
+    }
+    return options;
 }
 
-double optionalValue(int argc, char **argv, const std::string &name, double fallback) {
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::string(argv[i]) == name) return std::stod(argv[i + 1]);
+double numberOption(const std::map<std::string, std::string> &options, const char *name, double fallback = 0.0) {
+    const auto &value = options.at(name);
+    if (value.empty()) return fallback;
+    const char *start = value.c_str();
+    char *end = nullptr;
+    errno = 0;
+    const double number = std::strtod(start, &end);
+    if (end == start || *end != '\0' || errno == ERANGE || !std::isfinite(number)) {
+        throw std::runtime_error(std::string("invalid number for ") + name);
     }
-    return fallback;
-}
-
-std::string optionalString(int argc, char **argv, const std::string &name) {
-    for (int i = 1; i + 1 < argc; ++i) if (std::string(argv[i]) == name) return argv[i + 1];
-    return {};
+    return number;
 }
 
 class SoapyAPI {
@@ -72,7 +95,6 @@ public:
     using ActivateStream = int (*)(SoapySDRDevice *, SoapySDRStream *, int, long long, std::size_t);
     using DeactivateStream = int (*)(SoapySDRDevice *, SoapySDRStream *, int, long long);
     using ReadStream = int (*)(SoapySDRDevice *, SoapySDRStream *, void *const *, std::size_t, int *, long long *, long);
-    using WriteStream = int (*)(SoapySDRDevice *, SoapySDRStream *, const void *const *, std::size_t, int *, long long, long);
 
     SoapyAPI() {
 #ifdef _WIN32
@@ -117,7 +139,6 @@ public:
         activateStream = symbol<ActivateStream>("SoapySDRDevice_activateStream");
         deactivateStream = symbol<DeactivateStream>("SoapySDRDevice_deactivateStream");
         readStream = symbol<ReadStream>("SoapySDRDevice_readStream");
-        writeStream = symbol<WriteStream>("SoapySDRDevice_writeStream");
     }
 
     ~SoapyAPI() {
@@ -154,7 +175,6 @@ public:
     ActivateStream activateStream{};
     DeactivateStream deactivateStream{};
     ReadStream readStream{};
-    WriteStream writeStream{};
 
 private:
 #ifdef _WIN32
@@ -177,19 +197,23 @@ private:
 
 int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--version") {
-        std::cout << "gpsdr-soapy 3\n";
+        std::cout << "gpsdr-soapy 5 (receive-only)\n";
         return 0;
     }
     try {
-        const std::string arguments = valueFor(argc, argv, "--device");
-        const double frequency = std::stod(valueFor(argc, argv, "--frequency"));
-        const double rate = std::stod(valueFor(argc, argv, "--rate"));
-        const double gain = optionalValue(argc, argv, "--gain", -1.0);
-        const bool agc = optionalValue(argc, argv, "--agc", 0.0) != 0.0;
-        const double bandwidth = optionalValue(argc, argv, "--bandwidth", 0.0);
-        const double ppm = optionalValue(argc, argv, "--ppm", 0.0);
-        const std::string txFile = optionalString(argc, argv, "--tx-file");
-        const int direction = txFile.empty() ? soapyRx : soapyTx;
+        const auto options = parseOptions(argc, argv);
+        const auto &arguments = options.at("--device");
+        const double frequency = numberOption(options, "--frequency");
+        const double rate = numberOption(options, "--rate");
+        const double gain = numberOption(options, "--gain", -1.0);
+        const bool agc = numberOption(options, "--agc") != 0.0;
+        const double bandwidth = numberOption(options, "--bandwidth");
+        const double ppm = numberOption(options, "--ppm");
+        if (frequency <= 0.0 || rate <= 0.0) {
+            throw std::runtime_error("--frequency and --rate must be positive");
+        }
+        const bool tezukaCS8Receive = arguments.find("driver=tezuka") != std::string::npos &&
+            arguments.find("tezuka_format=CS8") != std::string::npos;
         SoapyAPI api;
 
         std::signal(SIGINT, stop);
@@ -205,61 +229,66 @@ int main(int argc, char **argv) {
         }
         SoapySDRStream *stream = nullptr;
         try {
-            api.check(api.setRate(device, direction, 0, rate), "set sample rate");
-            api.check(api.setFrequency(device, direction, 0, frequency, nullptr), "set frequency");
-            if (direction == soapyRx) api.check(api.setGainMode(device, direction, 0, agc), "set automatic gain");
-            if (gain >= 0.0) api.check(api.setGain(device, direction, 0, gain), "set gain");
-            if (bandwidth > 0.0) api.check(api.setBandwidth(device, direction, 0, bandwidth), "set filter bandwidth");
-            if (ppm != 0.0) api.check(api.setFrequencyCorrection(device, direction, 0, ppm), "set frequency correction");
-            // Receive at the common native CS16 boundary, then retain the high
-            // eight bits for GP-SDR's signed interleaved 8-bit pipeline. This
-            // preserves AD936x/Pluto's 12-bit sample resolution; asking its
-            // module for CS8 or scaling normalized CF32 directly reduced weak
-            // captures to only two or three quantization levels.
-            stream = api.setupStream(device, direction, direction == soapyRx ? soapyCS16 : soapyCF32, nullptr, 0, nullptr);
+            api.check(api.setRate(device, soapyRx, 0, rate), "set sample rate");
+            api.check(api.setFrequency(device, soapyRx, 0, frequency, nullptr), "set frequency");
+            api.check(api.setGainMode(device, soapyRx, 0, agc), "set automatic gain");
+            if (gain >= 0.0) api.check(api.setGain(device, soapyRx, 0, gain), "set gain");
+            if (bandwidth > 0.0) api.check(api.setBandwidth(device, soapyRx, 0, bandwidth), "set filter bandwidth");
+            if (ppm != 0.0) api.check(api.setFrequencyCorrection(device, soapyRx, 0, ppm), "set frequency correction");
+            // GP-SDR's receive pipeline uses signed 8-bit IQ. Standard Pluto
+            // transfers its 12-bit ADC samples in CS16 containers and quantizes
+            // here; the explicitly selected Tezuka path transfers CS8 on the
+            // wire and must not be scaled down a second time.
+            stream = api.setupStream(device, soapyRx, tezukaCS8Receive ? soapyCS8 : soapyCS16, nullptr, 0, nullptr);
             if (!stream) {
                 const char *message = api.lastError();
                 throw std::runtime_error(message && *message ? message : "SoapySDR did not create a receive stream");
             }
-            api.check(api.activateStream(device, stream, 0, 0, 0), "activate stream");
+            const bool windows = numberOption(options, "--windows") == 1;
+            if (windows && !tezukaCS8Receive) throw std::runtime_error("window mode needs Tezuka CS8");
+            if (!windows) api.check(api.activateStream(device, stream, 0, 0, 0), "activate stream");
 
             const std::size_t mtu = std::max<std::size_t>(1024, api.streamMTU(device, stream));
-            if (direction == soapyTx) {
-                std::FILE *input = std::fopen(txFile.c_str(), "rb");
-                if (!input) throw std::runtime_error("could not open transmit IQ file");
-                std::vector<std::int8_t> source(mtu * 2); std::vector<float> samples(mtu * 2);
-                while (running) {
-                    const std::size_t bytesRead = std::fread(source.data(), 1, source.size(), input), count = bytesRead / 2;
-                    if (count == 0) break;
-                    for (std::size_t i = 0; i < count * 2; ++i) samples[i] = static_cast<float>(source[i]) / 127.0f;
-                    std::size_t offset = 0;
-                    while (offset < count && running) {
-                        const void *buffers[] = {samples.data() + offset * 2}; int flags = 0;
-                        const int written = api.writeStream(device, stream, buffers, count - offset, &flags, 0, 500000);
-                        if (written == soapyTimeout) continue;
-                        if (written < 0) api.check(written, "write stream");
-                        offset += static_cast<std::size_t>(written);
-                    }
-                    if (bytesRead < source.size()) break;
-                }
-                std::fclose(input); api.deactivateStream(device, stream, 0, 0); api.closeStream(device, stream); api.unmake(device); return 0;
-            }
             std::vector<std::int16_t> iq(mtu * 2);
             std::vector<std::int8_t> bytes(mtu * 2);
-            void *buffers[] = {iq.data()};
-            while (running) {
+            void *buffers[] = {tezukaCS8Receive ? static_cast<void *>(bytes.data()) : static_cast<void *>(iq.data())};
+            // Each request starts a fresh RX buffer after tuning. No queue
+            // of old samples may be attributed to the next frequency.
+            while (windows && running) {
+                long long center, remaining;
+                if (!(std::cin >> center >> remaining)) break;
+                if (center <= 0 || remaining <= 0) throw std::runtime_error("invalid window");
+                api.check(api.setFrequency(device, soapyRx, 0, center, nullptr), "retune");
+                api.check(api.activateStream(device, stream, 0, 0, 0), "activate window");
+                bool settling = true;
+                while (running && remaining > 0) {
+                    int flags = 0;
+                    long long timestamp = 0;
+                    int n = api.readStream(device, stream, buffers, mtu, &flags, &timestamp, 1000000);
+                    if (n <= 0) throw std::runtime_error("window read failed");
+                    if (settling) { settling = false; continue; }
+                    const auto take = static_cast<std::size_t>(std::min<long long>(remaining, n));
+                    if (std::fwrite(bytes.data(), 2, take, stdout) != take) throw std::runtime_error("window write failed");
+                    remaining -= take;
+                }
+                api.check(api.deactivateStream(device, stream, 0, 0), "end window");
+                if (std::fflush(stdout)) throw std::runtime_error("window flush failed");
+            }
+            while (!windows && running) {
                 int flags = 0;
                 long long timestamp = 0;
                 const int count = api.readStream(device, stream, buffers, mtu, &flags, &timestamp, 500000);
                 if (count == soapyTimeout) continue;
                 if (count < 0) api.check(count, "read stream");
-                for (int i = 0; i < count * 2; ++i) {
-                    const int sample = static_cast<int>(iq[static_cast<std::size_t>(i)]) / 16;
-                    bytes[static_cast<std::size_t>(i)] = static_cast<std::int8_t>(std::clamp(sample, -128, 127));
+                if (!tezukaCS8Receive) {
+                    for (int i = 0; i < count * 2; ++i) {
+                        const int sample = static_cast<int>(iq[static_cast<std::size_t>(i)]) / 16;
+                        bytes[static_cast<std::size_t>(i)] = static_cast<std::int8_t>(std::clamp(sample, -128, 127));
+                    }
                 }
                 if (std::fwrite(bytes.data(), 2, static_cast<std::size_t>(count), stdout) != static_cast<std::size_t>(count)) break;
             }
-            api.deactivateStream(device, stream, 0, 0);
+            if (!windows) api.deactivateStream(device, stream, 0, 0);
             api.closeStream(device, stream);
             api.unmake(device);
             return 0;

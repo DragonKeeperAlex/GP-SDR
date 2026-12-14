@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -28,7 +29,61 @@ const (
 	mapperIntentStopped = "stopped"
 )
 
+func stationTezuka(d SDRDevice) bool {
+	return d.Kind == "PlutoSDR" && strings.HasPrefix(d.Driver, "SoapySDR:") && strings.Contains(soapyDeviceArguments(d), "tezuka_format=CS8")
+}
+func mapperChannelLimit(c MapperConfig) int {
+	if len(c.Ranges) == 0 {
+		return 1024
+	}
+	if c.ScanStrategy != "" {
+		return 4096
+	}
+	return 128
+}
+
+type signalHold struct {
+	index     int
+	frequency float64
+	until     time.Time
+}
+
+// Stay with the original channel. A second carrier cannot reset the timer.
+func (h *signalHold) keep(index int, channels []mapperChannelCoverage, now time.Time, seconds int) bool {
+	for _, ch := range channels {
+		if !ch.Active {
+			continue
+		}
+		if h.frequency == 0 {
+			*h = signalHold{index, ch.FrequencyHz, now.Add(time.Duration(seconds) * time.Second)}
+			return true
+		}
+		if h.frequency == ch.FrequencyHz && now.Before(h.until) {
+			return true
+		}
+	}
+	*h = signalHold{}
+	return false
+}
 func validateMapperPlan(config MapperConfig) (MapperConfig, error) {
+	if config.ScanStrategy != "" {
+		if (config.ScanStrategy != "fast" && config.ScanStrategy != "hold") || len(config.Ranges) == 0 || config.TimedFT8 || config.PreferredDecoder != "" {
+			return config, errors.New("fast and hold require a native power scan without a dedicated decoder")
+		}
+		if config.MaxHoldSeconds == 0 {
+			config.MaxHoldSeconds = 15
+		}
+		if config.MaxHoldSeconds < 1 || config.MaxHoldSeconds > 300 {
+			return config, errors.New("maximum hold must be 1 to 300 seconds")
+		}
+	}
+	if config.TimedFT8 {
+		if len(config.Ranges) != 1 || config.Ranges[0].StartHz != config.Ranges[0].EndHz || config.PreferredDecoder != "" {
+			return config, errors.New("timed FT8 needs a single USB dial frequency")
+		}
+		config.SampleRateHz = 8_000_000
+		config.ConcurrentChannels = 1
+	}
 	if len(config.Ranges) == 0 {
 		if config.ResumeOnRestart {
 			return config, errors.New("restart intent requires a native Mapper plan")
@@ -46,8 +101,8 @@ func validateMapperPlan(config MapperConfig) (MapperConfig, error) {
 		}
 	}
 	if config.Mode != "discovery" || config.ScheduleEnabled || config.UseAllReceivers ||
-		config.DwellMilliseconds > 5_000 || config.ConcurrentChannels > 128 {
-		return config, errors.New("native Mapper requires Discovery, one pinned receiver, up to five seconds per batch and 128 channels")
+		config.DwellMilliseconds > 5_000 || config.ConcurrentChannels > mapperChannelLimit(config) {
+		return config, errors.New("native Mapper requires Discovery, one pinned receiver, up to five seconds per batch and a valid channel count")
 	}
 	config.Ranges = slices.Clone(config.Ranges)
 	var total float64
@@ -99,6 +154,15 @@ func deviceTunesBetween(device SDRDevice, start, end float64) bool {
 }
 
 func newMapperBatchScheduler(job MapperJob, device SDRDevice) (*mapperBatchScheduler, error) {
+	if job.Config.TimedFT8 {
+		dial := job.Config.StartHz
+		if device.Kind != "HackRF" || strings.HasPrefix(device.Driver, "SoapySDR:") || dial < 1.5e6 || !deviceTunesBetween(device, dial-500000, dial+3600) {
+			return nil, errors.New("timed FT8 needs a native HackRF with tuning room 500 kHz below the dial")
+		}
+		if _, err := stationJT9(); err != nil {
+			return nil, err
+		}
+	}
 	scheduler := &mapperBatchScheduler{}
 	// A channel list can share one wideband capture across nearby entries.
 	// A true range retains an independent cursor and wall-time allocation.
@@ -274,6 +338,9 @@ func (r *Runtime) runNativeMapper(job MapperJob, device SDRDevice, handle *mappe
 	tuning := newMapperAdaptiveTuning(device, config)
 	failures := 0
 	var previous CaptureInterval
+	var hold signalHold
+	var stream stationStream
+	defer stream.close()
 	lastVisits := make([]time.Time, scheduler.totalBatches)
 	rollover := os.Getenv("GPSDR_STATION_ROLLOVER") == "1"
 	var nextStorageCheck time.Time
@@ -290,6 +357,15 @@ func (r *Runtime) runNativeMapper(job MapperJob, device SDRDevice, handle *mappe
 			if total > 0 && free < min(total/10, uint64(30_000_000_000)) {
 				return sessionID, errors.New("low free space on station disk, scan stopped to preserve existing captures")
 			}
+			if rollover && os.Getenv("GPSDR_STATION_COMPRESS") == "1" {
+				path, err := sealStationCoverage(filepath.Join(r.dataDirectory, "Data"), 32<<20, 5<<20)
+				if err != nil {
+					return sessionID, fmt.Errorf("station coverage rollover: %w", err)
+				}
+				if path != "" {
+					queueStationCompression(path)
+				}
+			}
 			nextStorageCheck = time.Now().Add(5 * time.Second)
 		}
 		if err := r.mapper.recoveryError(); err != nil {
@@ -301,34 +377,110 @@ func (r *Runtime) runNativeMapper(job MapperJob, device SDRDevice, handle *mappe
 			}
 		}
 		index, batch := scheduler.pick()
+		label := fmt.Sprintf("Range %d of %d", index+1, len(scheduler.ranges))
+		if hold.frequency != 0 {
+			index = hold.index
+			cursor := scheduler.ranges[index]
+			batch = cursor.batches[cursor.next]
+			label = fmt.Sprintf("Holding %.6f MHz until %s", hold.frequency/1e6, hold.until.Format("15:04:05"))
+		}
 		frequencies := make([]float64, 0, len(batch.Targets))
 		for _, target := range batch.Targets {
 			frequencies = append(frequencies, target.FrequencyHz)
 		}
 		r.mapper.BeginJobBatch(job.ID, sessionID, batch.batchIndex, scheduler.totalBatches, batch.targetIndex, scheduler.totalTargets,
-			frequencies, fmt.Sprintf("Range %d of %d", index+1, len(scheduler.ranges)), 0)
+			frequencies, label, 0)
 		start := r.mapperTime()
 		run := &mapperRunContext{JobID: job.ID, SessionID: sessionID, ReceiverSession: handle.session, Config: config,
 			Tuning: tuning, ConsecutiveFailures: &failures, PreviousCapture: &previous, NativeSchedule: true}
+		if config.ScanStrategy != "" && stationTezuka(device) && os.Getenv("GPSDR_STATION_WINDOWS") == "1" {
+			run.Stream = &stream
+		}
 		if device.Kind == "Simulator" {
+			simDwell := batch.Targets[0].Dwell
+			if hold.frequency != 0 {
+				simDwell = min(simDwell, hold.until.Sub(start))
+			}
 			select {
 			case <-handle.stop:
 				return sessionID, nil
-			case <-time.After(batch.Targets[0].Dwell):
+			case <-time.After(simDwell):
 			}
+			var simulated []mapperChannelCoverage
 			for offset, target := range batch.Targets {
 				active := batch.targetIndex+offset == int(sessionID%uint64(scheduler.totalTargets))
+				simulated = append(simulated, mapperChannelCoverage{FrequencyHz: target.FrequencyHz, Active: active})
 				r.mapper.ObserveJob(job.ID, device.ID, config, target.FrequencyHz, active, -48, -84, "Simulated", "", "Demo signal", "")
 			}
-			if scheduler.charge(index, r.mapperTime().Sub(start), true) {
+			waiting := config.ScanStrategy == "hold" && hold.keep(index, simulated, r.mapperTime(), config.MaxHoldSeconds)
+			if scheduler.charge(index, r.mapperTime().Sub(start), !waiting) {
 				r.mapper.CompleteJobPass(job.ID, sessionID)
 			}
 			r.mapper.recordRangeVisit(job.ID, sessionID, scheduler.ranges[index], r.mapperTime())
 			continue
 		}
-		keepRunning := r.processSurveyBatch(handle.stop, profile, device, batch.surveyTargetBatch, run)
-		if !keepRunning {
-			return sessionID, run.Failure
+		if config.TimedFT8 {
+			if err := r.ft8Window(handle.stop, device, batch.surveyTargetBatch, run); err != nil {
+				return sessionID, err
+			}
+			if run.Capture.Coverage == nil || surveyStopped(handle.stop) {
+				return sessionID, nil
+			}
+		} else {
+			stop := handle.stop
+			if hold.frequency != 0 {
+				remaining := hold.until.Sub(start)
+				// Do not launch a capture we already expect to cancel. A
+				// mid-frame timeout forces a cold reopen of the Pluto.
+				estimate := batch.Targets[0].Dwell
+				if run.Stream != nil {
+					estimate += 450 * time.Millisecond
+				}
+				if remaining <= estimate {
+					select {
+					case <-stop:
+						return sessionID, nil
+					case <-time.After(max(0, remaining)):
+					}
+					hold = signalHold{}
+					if scheduler.charge(index, r.mapperTime().Sub(start), true) {
+						r.mapper.CompleteJobPass(job.ID, sessionID)
+					}
+					r.mapper.recordRangeVisit(job.ID, sessionID, scheduler.ranges[index], r.mapperTime())
+					continue
+				}
+				bounded := make(chan struct{})
+				done := make(chan struct{})
+				timer := time.NewTimer(remaining)
+				go func() {
+					select {
+					case <-timer.C:
+					case <-handle.stop:
+					case <-done:
+						return
+					}
+					close(bounded)
+				}()
+				deferStop := func() { timer.Stop(); close(done) }
+				ok := r.processSurveyBatch(bounded, profile, device, batch.surveyTargetBatch, run)
+				deferStop()
+				if !ok && (run.Failure != nil || surveyStopped(stop)) {
+					return sessionID, run.Failure
+				}
+				if !ok && !r.mapperTime().Before(hold.until) {
+					hold = signalHold{}
+					if scheduler.charge(index, r.mapperTime().Sub(start), true) {
+						r.mapper.CompleteJobPass(job.ID, sessionID)
+					}
+					r.mapper.recordRangeVisit(job.ID, sessionID, scheduler.ranges[index], r.mapperTime())
+					continue
+				}
+				if !ok {
+					return sessionID, run.Failure
+				}
+			} else if !r.processSurveyBatch(stop, profile, device, batch.surveyTargetBatch, run) {
+				return sessionID, run.Failure
+			}
 		}
 		previous = run.Capture
 		evaluated := run.Capture.Coverage.Outcome == "evaluated"
@@ -339,7 +491,16 @@ func (r *Runtime) runNativeMapper(job MapperJob, device SDRDevice, handle *mappe
 				r.mapper.recordMapperRevisit(job.ID, sessionID, start.Sub(last))
 			}
 		}
-		complete := scheduler.charge(index, r.mapperTime().Sub(start), evaluated)
+		advance := evaluated
+		if config.ScanStrategy == "hold" {
+			if evaluated {
+				advance = !hold.keep(index, run.Capture.Coverage.Channels, r.mapperTime(), config.MaxHoldSeconds)
+			} else if hold.frequency != 0 && !r.mapperTime().Before(hold.until) {
+				hold = signalHold{}
+				advance = true
+			}
+		}
+		complete := scheduler.charge(index, r.mapperTime().Sub(start), advance)
 		if evaluated {
 			r.mapper.recordRangeVisit(job.ID, sessionID, scheduler.ranges[index], r.mapperTime())
 		}
@@ -355,6 +516,7 @@ func nativeMapperEnabled() bool {
 }
 
 type mapperPlanPreview struct {
+	Rate       int    `json:"sampleRateHz,omitempty"`
 	ReceiverID string `json:"receiverID"`
 	Owner      string `json:"currentOwner,omitempty"`
 	Batches    []int  `json:"batchesPerRange"`
@@ -385,6 +547,9 @@ func (r *Runtime) previewNativeMapperPlan(job MapperJob) (mapperPlanPreview, err
 		}
 		preview := mapperPlanPreview{Windows: schedule.totalBatches, Batches: make([]int, len(config.Ranges)), ReceiverID: device.ID, Owner: device.Owner, Targets: schedule.totalTargets, Enabled: r.nativeMapperEnabled}
 		for _, segment := range schedule.ranges {
+			for _, b := range segment.batches {
+				preview.Rate = max(preview.Rate, b.SampleRate)
+			}
 			for _, index := range segment.entries {
 				preview.Batches[index] = len(segment.batches)
 			}

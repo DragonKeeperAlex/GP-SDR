@@ -22,6 +22,9 @@ import (
 )
 
 type MapperConfig struct {
+	ScanStrategy       string            `json:"scanStrategy,omitempty"`
+	MaxHoldSeconds     int               `json:"maxHoldSeconds,omitempty"`
+	TimedFT8           bool              `json:"timedFT8,omitempty"`
 	Ranges             []MapperPlanRange `json:"ranges,omitempty"`
 	ResumeOnRestart    bool              `json:"resumeOnRestart,omitempty"`
 	SystemID           string            `json:"systemID,omitempty"`
@@ -527,7 +530,7 @@ func validateMapperScanConfig(config MapperConfig) (MapperConfig, error) {
 		config.PreferredDecoder = ""
 	}
 	if config.PreferredDecoder != "" {
-		known := map[string]bool{"dsd-fme": true, "dmr": true, "nxdn": true, "d-star": true, "ysf": true, "m17": true,
+		known := map[string]bool{"direwolf": true, "dsd-fme": true, "dmr": true, "nxdn": true, "d-star": true, "ysf": true, "m17": true,
 			"rtl-433": true, "dump1090": true, "multimon-ng": true, "acarsdec": true, "ais": true}
 		if !known[config.PreferredDecoder] {
 			return config, errors.New("Mapper decoder is not supported")
@@ -548,8 +551,12 @@ func validateMapperScanConfig(config MapperConfig) (MapperConfig, error) {
 		if !isFinitePositive(config.StepHz) {
 			return config, errors.New("discovery step must be greater than zero")
 		}
-		if config.DwellMilliseconds < 100 || int64(config.DwellMilliseconds) > 7*24*60*60*1000 {
-			return config, errors.New("Mapper dwell must be between 0.1 seconds and 7 days")
+		minimumDwell := 100
+		if len(config.Ranges) > 0 && config.ScanStrategy != "" {
+			minimumDwell = 20
+		}
+		if config.DwellMilliseconds < minimumDwell || int64(config.DwellMilliseconds) > 7*24*60*60*1000 {
+			return config, fmt.Errorf("Mapper dwell must be at least %d ms and at most 7 days", minimumDwell)
 		}
 	}
 	if config.DecipherListenSeconds == 0 {
@@ -593,11 +600,11 @@ func validateMapperScanConfig(config MapperConfig) (MapperConfig, error) {
 	if config.ConcurrentChannels == 0 {
 		config.ConcurrentChannels = defaultMapperConcurrentChannels(config.Mode)
 		if len(config.Ranges) > 0 {
-			config.ConcurrentChannels = min(config.ConcurrentChannels, 128)
+			config.ConcurrentChannels = mapperChannelLimit(config)
 		}
 	}
-	if config.ConcurrentChannels < 1 || config.ConcurrentChannels > 1024 {
-		return config, errors.New("simultaneous Mapper channels must be between 1 and 1,024")
+	if config.ConcurrentChannels < 1 || config.ConcurrentChannels > mapperChannelLimit(config) {
+		return config, fmt.Errorf("choose 1 to %d simultaneous channels", mapperChannelLimit(config))
 	}
 	if config.DetectionBandwidthHz != 0 && (config.DetectionBandwidthHz < 5_000 || config.DetectionBandwidthHz > 5_000_000) {
 		return config, errors.New("signal analysis width must be Auto or between 5 kHz and 5 MHz")
@@ -1015,11 +1022,11 @@ func (m *MapperManager) Update(config MapperConfig) (MapperStatus, error) {
 	if config.ConcurrentChannels == 0 {
 		config.ConcurrentChannels = defaultMapperConcurrentChannels(config.Mode)
 		if len(config.Ranges) > 0 {
-			config.ConcurrentChannels = min(config.ConcurrentChannels, 128)
+			config.ConcurrentChannels = mapperChannelLimit(config)
 		}
 	}
-	if config.ConcurrentChannels < 1 || config.ConcurrentChannels > 1024 {
-		return MapperStatus{}, errors.New("simultaneous Mapper channels must be between 1 and 1,024")
+	if config.ConcurrentChannels < 1 || config.ConcurrentChannels > mapperChannelLimit(config) {
+		return MapperStatus{}, fmt.Errorf("choose 1 to %d simultaneous channels", mapperChannelLimit(config))
 	}
 	if config.IncludeLocation {
 		if config.Latitude == nil || config.Longitude == nil || *config.Latitude < -90 || *config.Latitude > 90 || *config.Longitude < -180 || *config.Longitude > 180 {

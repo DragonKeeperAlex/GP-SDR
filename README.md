@@ -1,5 +1,11 @@
 # GP-SDR
 
+> **Mapper station branch**
+> The server on this branch opens only Mapper and saved scan lists. See the
+> [station guide](Docs/MAPPER_STATION.md) for modes, build instructions, receiver
+> profiles and trial limitations. The release description below covers the
+> broader application retained in this repository.
+
 **General Purpose Software Designed Radio** is an app-first, receive-only SDR
 workstation for scanning, tuning, logging, P25 trunk following, wideband channel
 mixing, and later review. The native macOS app contains the complete interface

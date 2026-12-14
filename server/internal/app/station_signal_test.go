@@ -51,3 +51,16 @@ func TestStationSyntheticCapture(t *testing.T) {
 	}
 	t.Logf("128 checks, one hit; batch %s, including analysis %s, home result %t", elapsed, time.Since(start), event.ModelSuggestion != nil)
 }
+
+func TestStationFT8Evidence(t *testing.T) {
+	output := "123445 -11 0.1 1200 ~ CQ W1AW FN31\n123430 -7 -0.1 1500 ~ OLD\n123445 -9 0.0 1100 ~ BAD ?\n<DecodeFinished>"
+	frames := parseFT8(output, "123445")
+	if len(frames) != 1 || frames[0].Summary != "CQ W1AW FN31" {
+		t.Fatalf("unexpected FT8 evidence: %+v", frames)
+	}
+	config := nativeFixtureJob("rx").Config
+	config.TimedFT8 = true
+	if _, err := validateMapperScanConfig(config); err == nil {
+		t.Fatal("timed FT8 accepted an ordinary sweep")
+	}
+}
