@@ -2,9 +2,29 @@ package app
 
 import (
 	"math"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
+
+func TestPlutoCaptureAllowsSlowSoapyOpen(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a POSIX helper")
+	}
+	directory := t.TempDir()
+	helper := filepath.Join(directory, "gpsdr-soapy")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nsleep 5\ndd if=/dev/zero bs=4096 count=1 2>/dev/null\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GPSDR_HELPERS", directory)
+	device := SDRDevice{Kind: "PlutoSDR", Driver: "SoapySDR:tezuka"}
+	data, _, err := captureWindow(device, CaptureSpec{CenterFrequencyHz: 144000000, SampleRateHz: 1000000}, time.Millisecond, make(chan struct{}))
+	if err != nil || len(data) != 4096 {
+		t.Fatalf("slow Pluto startup failed: bytes=%d error=%v", len(data), err)
+	}
+}
 
 func TestDefaultChannelDwellAllowsFiniteFileDecodersToObserveFrames(t *testing.T) {
 	for decoder, minimum := range map[string]time.Duration{

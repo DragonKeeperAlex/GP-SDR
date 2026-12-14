@@ -237,7 +237,7 @@ func WriteMonoWAV(path string, samples []int16, sampleRate int) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	file, err := os.Create(path)
+	file, err := os.Create(path + ".part")
 	if err != nil {
 		return err
 	}
@@ -260,7 +260,16 @@ func WriteMonoWAV(path string, samples []int16, sampleRate int) error {
 	if _, err := file.Write(header); err != nil {
 		return err
 	}
-	return binary.Write(file, binary.LittleEndian, samples)
+	if err := binary.Write(file, binary.LittleEndian, samples); err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(path+".part", path)
 }
 
 func maxInt(a, b int) int {

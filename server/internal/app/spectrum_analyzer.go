@@ -31,21 +31,27 @@ type spectrumAnalyzerState struct {
 	mu sync.RWMutex
 	SpectrumAnalyzerStatus
 	stop chan struct{}
+	done chan struct{}
 }
 
 func (r *Runtime) SpectrumAnalyzerStatus() SpectrumAnalyzerStatus {
-	if r.spectrumAnalyzer == nil {
+	r.mu.RLock()
+	state := r.spectrumAnalyzer
+	r.mu.RUnlock()
+	if state == nil {
 		return SpectrumAnalyzerStatus{}
 	}
-	r.spectrumAnalyzer.mu.RLock()
-	defer r.spectrumAnalyzer.mu.RUnlock()
-	status := r.spectrumAnalyzer.SpectrumAnalyzerStatus
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	status := state.SpectrumAnalyzerStatus
 	status.BinsDBFS = append([]float64(nil), status.BinsDBFS...)
 	status.DeviceIDs = append([]string(nil), status.DeviceIDs...)
 	return status
 }
 
 func (r *Runtime) StartSpectrumAnalyzer(request SpectrumAnalyzerRequest) (SpectrumAnalyzerStatus, error) {
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
 	if !(request.StartHz > 0) || request.EndHz <= request.StartHz {
 		return SpectrumAnalyzerStatus{}, errors.New("a valid spectrum range is required")
 	}
@@ -59,6 +65,16 @@ func (r *Runtime) StartSpectrumAnalyzer(request SpectrumAnalyzerRequest) (Spectr
 			}
 		}
 	}
+	if len(selected) != len(request.DeviceIDs) {
+		return r.SpectrumAnalyzerStatus(), errors.New("one or more selected receivers are unavailable")
+	}
+	ignore := ""
+	if r.SpectrumAnalyzerStatus().Running {
+		ignore = "Spectrum analyzer"
+	}
+	if err := r.receiverOwnership.check(selected, ignore); err != nil {
+		return r.SpectrumAnalyzerStatus(), err
+	}
 	if len(selected) == 0 {
 		return SpectrumAnalyzerStatus{}, errors.New("select at least one connected receiver")
 	}
@@ -68,19 +84,29 @@ func (r *Runtime) StartSpectrumAnalyzer(request SpectrumAnalyzerRequest) (Spectr
 	if request.BinCount > 32768 {
 		request.BinCount = 32768
 	}
-	r.StopSpectrumAnalyzer()
+	r.stopSpectrumAnalyzer()
+	release, err := r.reserveReceivers("Spectrum analyzer", selected)
+	if err != nil {
+		return r.SpectrumAnalyzerStatus(), err
+	}
 	state := &spectrumAnalyzerState{SpectrumAnalyzerStatus: SpectrumAnalyzerStatus{Running: true, StartHz: request.StartHz, EndHz: request.EndHz, DeviceIDs: append([]string(nil), request.DeviceIDs...), BinsDBFS: make([]float64, request.BinCount)}, stop: make(chan struct{})}
+	state.done = make(chan struct{})
 	for i := range state.BinsDBFS {
 		state.BinsDBFS[i] = -120
 	}
 	r.mu.Lock()
 	r.spectrumAnalyzer = state
 	r.mu.Unlock()
-	go r.runSpectrumAnalyzer(state, request, selected)
+	go func() { defer close(state.done); defer release(); r.runSpectrumAnalyzer(state, request, selected) }()
 	return r.SpectrumAnalyzerStatus(), nil
 }
 
 func (r *Runtime) StopSpectrumAnalyzer() SpectrumAnalyzerStatus {
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
+	return r.stopSpectrumAnalyzer()
+}
+func (r *Runtime) stopSpectrumAnalyzer() SpectrumAnalyzerStatus {
 	r.mu.RLock()
 	state := r.spectrumAnalyzer
 	r.mu.RUnlock()
@@ -93,6 +119,11 @@ func (r *Runtime) StopSpectrumAnalyzer() SpectrumAnalyzerStatus {
 		state.Running = false
 	}
 	state.mu.Unlock()
+	if !waitReceiverDone(state.done) {
+		state.mu.Lock()
+		state.LastError = "Receiver release is still pending"
+		state.mu.Unlock()
+	}
 	return r.SpectrumAnalyzerStatus()
 }
 
@@ -116,6 +147,7 @@ func (r *Runtime) ClearSpectrumAnalyzer() SpectrumAnalyzerStatus {
 }
 
 func (r *Runtime) runSpectrumAnalyzer(state *spectrumAnalyzerState, request SpectrumAnalyzerRequest, devices []SDRDevice) {
+	defer func() { state.mu.Lock(); state.Running = false; state.mu.Unlock() }()
 	for {
 		state.mu.RLock()
 		beforeSlices := state.Slices

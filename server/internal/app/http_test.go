@@ -25,6 +25,7 @@ func TestPasswordSignInAuthorizesBrowserSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := NewServer(runtimeState, fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok")}}, "127.0.0.1", 8073, "token")
+	t.Setenv("GPSDR_TRUSTED_PROXIES", "192.0.2.1/32")
 	if err := server.SetPasswordAuthentication(hash, true); err != nil {
 		t.Fatal(err)
 	}
@@ -32,6 +33,7 @@ func TestPasswordSignInAuthorizesBrowserSession(t *testing.T) {
 	body, _ := json.Marshal(map[string]string{"password": "field-console-password"})
 	login := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(body))
 	login.Header.Set("X-Forwarded-Proto", "https")
+	login.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, login)
 	if response.Code != http.StatusOK {
@@ -65,6 +67,7 @@ func TestPasswordSignInRequiresHTTPS(t *testing.T) {
 		t.Fatal(err)
 	}
 	request := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"password":"field-console-password"}`))
+	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, request)
 	if response.Code != http.StatusForbidden {
@@ -122,14 +125,17 @@ func TestAPIToken(t *testing.T) {
 	}
 }
 
-func TestLoopbackKioskDoesNotNeedLANToken(t *testing.T) {
+func TestLoopbackKioskNeedsExplicitLocalCredential(t *testing.T) {
 	runtime, err := NewRuntime(t.TempDir(), "http://127.0.0.1:8073/", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	server := NewServer(runtime, fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok")}}, "127.0.0.1", 8073, "secret")
 	request := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	server.SetLocalAuthentication("test-kiosk-credential-at-least-32-characters")
+	request.Host = "127.0.0.1:8073"
 	request.RemoteAddr = "127.0.0.1:43210"
+	request.Header.Set("X-GP-SDR-Local-Token", "test-kiosk-credential-at-least-32-characters")
 	response := httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
@@ -198,7 +204,7 @@ func TestLegacyAPITokenHeaderRemainsCompatible(t *testing.T) {
 }
 
 func TestServerServesStaticUIWhileRuntimeStarts(t *testing.T) {
-	server := NewServer(nil, fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ready")}}, "127.0.0.1", 8073, "")
+	server := NewServer(nil, fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ready")}}, "127.0.0.1", 8073, "startup-fixture-token")
 	response := httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
 	if response.Code != http.StatusOK || response.Body.String() != "ready" {
@@ -206,7 +212,7 @@ func TestServerServesStaticUIWhileRuntimeStarts(t *testing.T) {
 	}
 
 	response = httptest.NewRecorder()
-	server.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	server.Handler().ServeHTTP(response, startupAPIRequest())
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("startup API response = %d, want %d", response.Code, http.StatusServiceUnavailable)
 	}
@@ -217,8 +223,14 @@ func TestServerServesStaticUIWhileRuntimeStarts(t *testing.T) {
 	}
 	server.SetRuntime(runtime)
 	response = httptest.NewRecorder()
-	server.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	server.Handler().ServeHTTP(response, startupAPIRequest())
 	if response.Code != http.StatusOK {
 		t.Fatalf("ready API response = %d, want %d", response.Code, http.StatusOK)
 	}
+}
+
+func startupAPIRequest() *http.Request {
+	r := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	r.Header.Set("X-GP-SDR-Token", "startup-fixture-token")
+	return r
 }

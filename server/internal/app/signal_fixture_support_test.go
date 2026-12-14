@@ -256,3 +256,7 @@ func saveSignalFixture(dataDirectory string, iq []byte, manifest SignalFixtureMa
 	}
 	return manifest, nil
 }
+
+func signedIQByte(value float64) byte {
+	return byte(int8(max(-127, min(127, int(math.Round(value))))))
+}

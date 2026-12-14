@@ -147,18 +147,30 @@ func applyPlutoPreference(d *SDRDevice, uri string) {
 		if option.URI == uri || strings.HasPrefix(uri, "usb:") && strings.HasPrefix(option.URI, "usb:") {
 			uri = option.URI
 			d.Transport = uri
-			d.DeviceArguments = "driver=plutosdr,uri=" + uri
+			d.DeviceArguments = plutoSoapyArguments(*d, uri)
 			return
 		}
 	}
 	// Retain the requested route and fail visibly; never silently use USB.
 	d.Transport = uri
-	d.DeviceArguments = "driver=plutosdr,uri=" + uri
+	d.DeviceArguments = plutoSoapyArguments(*d, uri)
 	d.Connected = false
 	d.Note = ptr("Saved Pluto transport is unavailable. Reconnect it or select another connection in Hardware.")
 }
 
+func plutoSoapyArguments(d SDRDevice, uri string) string {
+	if d.Driver == "SoapySDR:tezuka" {
+		return "driver=tezuka,uri=" + uri + ",tezuka_format=CS8"
+	}
+	return "driver=plutosdr,uri=" + uri
+}
+
 func (r *Runtime) SetPlutoTransport(id, uri string) (SDRDevice, error) {
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
+	if !r.receiverOwnership.idle() {
+		return SDRDevice{}, errors.New("stop receiver work and wait for release before probing Pluto")
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.running || len(r.mapperJobs) > 0 || r.characterization != nil && r.characterization.Status().Running {
@@ -188,7 +200,7 @@ func (r *Runtime) SetPlutoTransport(id, uri string) (SDRDevice, error) {
 	if err != nil {
 		return SDRDevice{}, err
 	}
-	probe, err := runTool(tool, []string{"--probe=driver=plutosdr,uri=" + uri}, 15*time.Second)
+	probe, err := runTool(tool, []string{"--probe=" + plutoSoapyArguments(device, uri)}, 15*time.Second)
 	if err != nil || !strings.Contains(probe, "Device identification") {
 		return SDRDevice{}, errors.New("selected Pluto connection did not respond")
 	}

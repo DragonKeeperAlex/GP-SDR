@@ -77,6 +77,10 @@ func runCandidateDecoder(parent context.Context, decoderID string, audio []int16
 	defer cancel()
 	switch decoderID {
 	case "multimon-ng":
+		modes := multimonModes(requestedDecoder)
+		if len(modes) == 0 {
+			return nil, fmt.Errorf("%s is outside the multimon-ng audio adapter contract", requestedDecoder)
+		}
 		executable, err := findTool("multimon-ng")
 		if err != nil {
 			return nil, err
@@ -86,7 +90,11 @@ func runCandidateDecoder(parent context.Context, decoderID string, audio []int16
 		if err := binary.Write(&input, binary.LittleEndian, pcm); err != nil {
 			return nil, err
 		}
-		command := exec.CommandContext(ctx, executable, "-q", "-t", "raw", "-a", "POCSAG512", "-a", "POCSAG1200", "-a", "POCSAG2400", "-a", "FLEX", "-a", "AFSK1200", "-")
+		args := []string{"-q", "-t", "raw"}
+		for _, mode := range modes {
+			args = append(args, "-a", mode)
+		}
+		command := exec.CommandContext(ctx, executable, append(args, "-")...)
 		command.Stdin = &input
 		output, err := command.CombinedOutput()
 		return parseTextDecoderOutput(decoderID, string(output)), decoderCommandError(err, output)
@@ -134,7 +142,7 @@ func runCandidateDecoder(parent context.Context, decoderID string, audio []int16
 		}
 		return messages, decoderCommandError(err, output)
 	case "dump978":
-		executable, err := findAnyTool("dump978", "dump978-fa")
+		executable, err := findTool("dump978")
 		if err != nil {
 			return nil, err
 		}
@@ -160,12 +168,30 @@ func runCandidateDecoder(parent context.Context, decoderID string, audio []int16
 		if err != nil {
 			return nil, err
 		}
+		executable, err = filepath.Abs(executable)
+		if err != nil {
+			return nil, err
+		}
 		pcm := resamplePCM(audio, audioRate, 48_000)
 		var input bytes.Buffer
 		if err := binary.Write(&input, binary.LittleEndian, pcm); err != nil {
 			return nil, err
 		}
-		command := exec.CommandContext(ctx, executable, "-q", "h", "-q", "d", "-r", "48000", "-t", "0", "-")
+		directory, err := os.MkdirTemp("", "gpsdr-direwolf-*")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(directory)
+		// Use a private configuration to avoid inheriting any hardware,
+		// digipeating, or gateway settings from a user installation.
+		const configName = "gpsdr-rx.conf"
+		const config = "ADEVICE stdin null\nAGWPORT 0\nKISSPORT 0\nDNSSD 0\n"
+		if err := os.WriteFile(filepath.Join(directory, configName), []byte(config), 0o600); err != nil {
+			return nil, err
+		}
+		// A short relative config name also fits Dire Wolf's path buffer.
+		command := exec.CommandContext(ctx, executable, "-c", configName, "-q", "h", "-q", "d", "-r", "48000", "-n", "1", "-t", "0", "-")
+		command.Dir = directory
 		command.Stdin = &input
 		output, err := command.CombinedOutput()
 		return parseDirewolfOutput(output), decoderCommandError(err, output)
@@ -176,7 +202,7 @@ func runCandidateDecoder(parent context.Context, decoderID string, audio []int16
 		}
 		return runImageAudioDecoder(ctx, executable, "noaa-apt", audio, audioRate, "-o")
 	case "sstv":
-		executable, err := findAnyTool("open-sstv-decode", "sstv-decode", "qsstv")
+		executable, err := findSSTVDecoder()
 		if err != nil {
 			return nil, err
 		}
@@ -219,7 +245,43 @@ func runCandidateDecoder(parent context.Context, decoderID string, audio []int16
 	}
 }
 
+var errHeadlessQSSTV = errors.New("QSSTV requires an interactive desktop and is not supported by the headless bridge")
+
+func isQSSTVName(path string) bool {
+	return strings.TrimSuffix(strings.ToLower(filepath.Base(path)), ".exe") == "qsstv"
+}
+
+func isQSSTVExecutable(executable string) bool {
+	if isQSSTVName(executable) {
+		return true
+	}
+	resolved, err := filepath.EvalSymlinks(executable)
+	return err == nil && isQSSTVName(resolved)
+}
+
+func findSSTVDecoder() (string, error) {
+	var desktopExecutable string
+	for _, name := range []string{"open-sstv-decode", "sstv-decode"} {
+		if executable, err := findTool(name); err == nil {
+			if !isQSSTVExecutable(executable) {
+				return executable, nil
+			}
+			desktopExecutable = executable
+		}
+	}
+	if desktopExecutable == "" {
+		desktopExecutable, _ = findAnyTool("qsstv", "qsstv.exe")
+	}
+	if desktopExecutable != "" {
+		return desktopExecutable, errHeadlessQSSTV
+	}
+	return "", errors.New("open-sstv-decode or sstv-decode is not installed")
+}
+
 func runImageAudioDecoder(ctx context.Context, executable, decoderID string, audio []int16, audioRate int, outputFlag string) ([]DecoderMessage, error) {
+	if isQSSTVExecutable(executable) {
+		return nil, errHeadlessQSSTV
+	}
 	directory, err := os.MkdirTemp("", "gpsdr-image-decoder-*")
 	if err != nil {
 		return nil, err
@@ -231,14 +293,21 @@ func runImageAudioDecoder(ctx context.Context, executable, decoderID string, aud
 		return nil, err
 	}
 	command := exec.CommandContext(ctx, executable, input, outputFlag, output)
-	if strings.HasSuffix(strings.ToLower(filepath.Base(executable)), "qsstv") {
-		return nil, errors.New("qsstv requires an interactive desktop and is not supported by the headless bridge")
-	}
 	combined, err := command.CombinedOutput()
 	if err != nil {
 		return nil, decoderCommandError(err, combined)
 	}
 	if info, statErr := os.Stat(output); statErr == nil && info.Size() > 0 {
+		if info.Size() > 32<<20 {
+			return nil, errors.New("decoded image exceeds 32 MiB")
+		}
+		data, readErr := os.ReadFile(output)
+		if readErr != nil {
+			return nil, readErr
+		}
+		if err := checkedPNG(data); err != nil {
+			return nil, err
+		}
 		artifact, err := os.CreateTemp("", "gpsdr-decoded-*.png")
 		if err != nil {
 			return nil, err
@@ -500,7 +569,12 @@ func resamplePCM(samples []int16, sourceRate, targetRate int) []int16 {
 	return result
 }
 
-var decoderProtocolPattern = regexp.MustCompile(`(?i)\b(P25|DMR|NXDN|D-?STAR|YSF|POCSAG(?:512|1200|2400)?|FLEX|AFSK1200|MDC1200|DTMF)\b`)
+var decoderProtocolPattern = regexp.MustCompile(`(?i)\b(P25|DMR|NXDN|D-?STAR|YSF|M17|POCSAG(?:512|1200|2400)|FLEX|AFSK1200)\b`)
+var multimonPOCSAG = regexp.MustCompile(`^POCSAG(512|1200|2400):\s+Address:\s+[0-9]{1,7}\s+Function:\s+[0-3](\s|$)`)
+var multimonFLEX = regexp.MustCompile(`^FLEX:.*\[[0-9]{9}\] +(ALN|NUM|TON|HEX|BIN)(\s|$)`)
+var multimonFLEXPipe = regexp.MustCompile(`^FLEX\|(?:[^|]+\|){2,3}[0-9]{9}\|(ALN|NUM|TON|HEX|BIN)(\||$)`)
+var multimonAFSK = regexp.MustCompile(`^AFSK1200: fm (?:[A-Z0-9]{1,6}-[0-9]{1,2}|\?) to [A-Z0-9]{1,6}-[0-9]{1,2}\b`)
+var dsdNAC = regexp.MustCompile(`(?i)\bNAC:\s*[0-9a-f]{3}\b`)
 var decoderSlotPattern = regexp.MustCompile(`(?i)\b(?:slot|timeslot|ts)\s*[:=#-]?\s*([12])\b`)
 var decoderColorCodePattern = regexp.MustCompile(`(?i)\b(?:color\s*code|cc)\s*[:=#-]?\s*(\d{1,2})\b`)
 var decoderTalkgroupPattern = regexp.MustCompile(`(?i)\b(?:tgt|tg|talkgroup)\s*[:=#-]?\s*(\d{1,8})\b`)
@@ -538,17 +612,22 @@ func decoderLineIsEvidence(decoderID, line string) bool {
 	if strings.TrimSpace(line) == "" {
 		return false
 	}
-	if canonicalDecoderID(decoderID) != "dsd-fme" {
+	switch canonicalDecoderID(decoderID) {
+	case "multimon-ng":
+		return multimonPOCSAG.MatchString(line) || multimonFLEX.MatchString(line) || multimonFLEXPipe.MatchString(line) || multimonAFSK.MatchString(line)
+	case "dsd-fme":
+		lower := strings.ToLower(strings.TrimSpace(line))
+		for _, marker := range []string{"decoding ", "decoder options", "enabled protocols", "slot voice preference"} {
+			if strings.Contains(lower, marker) {
+				return false
+			}
+		}
+		// Recognition of sync or a protocol name alone is not a frame.
+		return (decoderSourcePattern.MatchString(line) && decoderTalkgroupPattern.MatchString(line)) ||
+			(dsdNAC.MatchString(line) && strings.Contains(lower, "duid:"))
+	default:
 		return true
 	}
-	lower := strings.ToLower(strings.TrimSpace(line))
-	for _, marker := range []string{"decoding auto", "decoder options", "enabled protocols", "p25, ysf", "p25 dmr"} {
-		if strings.Contains(lower, marker) {
-			return false
-		}
-	}
-	// DSD-FME status banners name protocols but contain no received frame.
-	return decoderSlotPattern.MatchString(line) || decoderColorCodePattern.MatchString(line) || decoderTalkgroupPattern.MatchString(line) || decoderSourcePattern.MatchString(line) || strings.Contains(lower, "voice") || strings.Contains(lower, "data") || strings.Contains(lower, "sync") || strings.Contains(lower, "nac:") || strings.Contains(lower, "wacn")
 }
 
 func validDecoderMessages(messages []DecoderMessage) []DecoderMessage {
@@ -587,6 +666,10 @@ func parseRTL433Output(output []byte) []DecoderMessage {
 			summary += " · ID " + identifier
 		}
 		if summary == "" {
+			// A JSON status/statistics record is not a sensor message.
+			if decoderMapValue(item, "temperature_C", "temperature_F", "humidity", "pressure_kPa") == "" {
+				continue
+			}
 			summary = "Decoded ISM sensor frame"
 		}
 		raw, _ := json.Marshal(item)
@@ -598,7 +681,7 @@ func parseRTL433Output(output []byte) []DecoderMessage {
 	return result
 }
 
-var modeSFramePattern = regexp.MustCompile(`(?m)[*@]([0-9A-Fa-f]{14}|[0-9A-Fa-f]{28});`)
+var modeSFramePattern = regexp.MustCompile(`(?m)^\*([0-9A-Fa-f]{14}|[0-9A-Fa-f]{28});\r?$`)
 
 func parseDump1090Output(output []byte) []DecoderMessage {
 	frames := modeSFramePattern.FindAllSubmatch(output, 25)
@@ -614,7 +697,9 @@ func parseDump1090Output(output []byte) []DecoderMessage {
 	return result
 }
 
-var uatFramePattern = regexp.MustCompile(`(?m)[+@]([0-9A-Fa-f]{28,56});`)
+// The stdin decoder emits aircraft downlinks prefixed by '-'. Uplink
+// traffic ('+') is a different payload and cannot establish an aircraft hit.
+var uatFramePattern = regexp.MustCompile(`(?m)^-([0-9A-Fa-f]{36}|[0-9A-Fa-f]{68})(?:;rs=[0-9]+)?;\r?$`)
 
 func parseDump978Output(output []byte) []DecoderMessage {
 	frames := uatFramePattern.FindAllSubmatch(output, 25)
@@ -650,11 +735,14 @@ func parseDirewolfOutput(output []byte) []DecoderMessage {
 	return result
 }
 
+var acarsOneline = regexp.MustCompile(`^#[0-9]+ \(L:\s*[+-]?[0-9]+(?:\.[0-9]+)?(?:/[+-]?[0-9]+(?:\.[0-9]+)?)?\s+E:[0-9]+\)\s+\S+`)
+var aisMMSI = regexp.MustCompile(`^[0-9]{1,9}$`)
+
 func parseACARSOutput(output []byte) []DecoderMessage {
 	result := make([]DecoderMessage, 0)
 	for _, raw := range bytes.Split(output, []byte{'\n'}) {
 		line := strings.TrimSpace(string(raw))
-		if !strings.HasPrefix(line, "#") || len(line) < 8 {
+		if !acarsOneline.MatchString(line) {
 			continue
 		}
 		if len(line) > 1000 {
@@ -676,6 +764,10 @@ func parseAISOutput(output []byte) []DecoderMessage {
 			continue
 		}
 		mmsi := decoderMapValue(item, "mmsi", "MMSI", "userid", "UserID")
+		if !aisMMSI.MatchString(mmsi) || strings.Trim(mmsi, "0") == "" {
+			continue
+		}
+		mmsi = strings.Repeat("0", 9-len(mmsi)) + mmsi
 		name := decoderMapValue(item, "shipname", "ship_name", "shipName", "name", "NAME", "vessel_name", "VesselName")
 		callsign := decoderMapValue(item, "callsign", "call_sign", "CALLSIGN", "callSign")
 		parts := []string{"AIS vessel frame"}

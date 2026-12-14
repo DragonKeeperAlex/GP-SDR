@@ -260,11 +260,20 @@ func (s *localRTLSession) stop() {
 		}
 		_ = command.Process.Kill()
 		if done != nil {
-			select {
-			case <-done:
-			case <-time.After(500 * time.Millisecond):
-			}
+			<-done
 		}
+	}
+}
+
+func shutdownLocalRTLDevice(id string) {
+	localRTLSessions.Lock()
+	session := localRTLSessions.items[id]
+	delete(localRTLSessions.items, id)
+	localRTLSessions.Unlock()
+	if session != nil {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		session.stop()
 	}
 }
 

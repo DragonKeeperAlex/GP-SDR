@@ -37,66 +37,25 @@ func TestTunerFallsBackWhenSelectedDecoderIsUnavailable(t *testing.T) {
 	}
 }
 
-func TestTransmitLabExposesGroundedFixtureControls(t *testing.T) {
+func TestWebOmitsRetiredTransmitAndRelayControls(t *testing.T) {
 	indexData, err := os.ReadFile(filepath.Join("..", "..", "web", "index.html"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	index := string(indexData)
-	for _, required := range []string{`id="transmit-source"`, `value="fixture">Known test fixture`, `id="fixture-kind"`, `value="qpsk"`, `id="fixture-snr"`, `id="fixture-offset"`, `id="fixture-iq-phase"`, `id="fixture-result"`} {
-		if !strings.Contains(index, required) {
-			t.Fatalf("fixture control %q is missing", required)
+	for _, retired := range []string{`id="view-transmit"`, `id="view-relay"`, `data-view="transmit"`, `data-view="relay"`,
+		`id="expert-transmit-toggle"`, `id="transmit-source"`, `id="relay-start"`} {
+		if strings.Contains(string(indexData), retired) {
+			t.Fatalf("retired control %q is still in the console", retired)
 		}
 	}
 	appData, err := os.ReadFile(filepath.Join("..", "..", "web", "app.js"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	app := string(appData)
-	for _, required := range []string{"fixtureMode", "frequencyOffsetHz", "measuredEVMPercent", "decodeStatus"} {
-		if !strings.Contains(app, required) {
-			t.Fatalf("fixture behavior %q is missing", required)
+	for _, retired := range []string{"/api/transmit", "/api/relay", "expertTransmitMode"} {
+		if strings.Contains(string(appData), retired) {
+			t.Fatalf("the console still refers to retired behavior %q", retired)
 		}
-	}
-}
-
-func TestExpertTransmitModeRemovesOnlyRepeatedAcknowledgement(t *testing.T) {
-	indexData, err := os.ReadFile(filepath.Join("..", "..", "web", "index.html"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	index := string(indexData)
-	for _, required := range []string{`id="expert-transmit-toggle"`, `I know what I’m doing`, `does not bypass local-only access`, `60-second transmission ceiling`} {
-		if !strings.Contains(index, required) {
-			t.Fatalf("expert-mode disclosure %q is missing", required)
-		}
-	}
-	appData, err := os.ReadFile(filepath.Join("..", "..", "web", "app.js"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	app := string(appData)
-	for _, required := range []string{`gpsdr-expert-transmit-v1`, `Enable expert transmit mode?`, `if(expertTransmitMode&&!$('#transmit-dry-run').checked)$('#transmit-armed').checked=true`} {
-		if !strings.Contains(app, required) {
-			t.Fatalf("expert-mode behavior %q is missing", required)
-		}
-	}
-	backendData, err := os.ReadFile("transmit.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	backend := string(backendData)
-	for _, required := range []string{`request.DurationSecond > 60`, `!request.DryRun && !request.Armed`, `device.FirmwareSelfTestWarning`} {
-		if !strings.Contains(backend, required) {
-			t.Fatalf("non-bypassable transmit guard %q is missing", required)
-		}
-	}
-	httpData, err := os.ReadFile("http.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(httpData), `if !requestIsLocal(r)`) {
-		t.Fatal("local-computer transmit restriction is missing")
 	}
 }
 
@@ -152,7 +111,7 @@ func TestBandMonitorIncludesLiveWidebandDisplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := string(appData)
-	for _, required := range []string{"drawSpectrumCanvas($('#band-spectrum'))", "drawWaterfallCanvas(canvas)", "selectedDevice=connected.find", "Applied receiver state", "telemetryMatches"} {
+	for _, required := range []string{"drawSpectrumCanvas($('#band-spectrum'))", "drawWaterfallCanvas(canvas)", "selectedDevice=connected.find", "Configured receiver state", "telemetryMatches"} {
 		if !strings.Contains(app, required) {
 			t.Fatalf("Band Monitor behavior %q is missing", required)
 		}
@@ -165,9 +124,9 @@ func TestLiveOverviewKeepsSessionControlsAndPromotesDecoderWorkspaces(t *testing
 		t.Fatal(err)
 	}
 	index := string(indexData)
-	for _, required := range []string{`id="live-task-overview"`, `id="live-quick-controls"`, `data-decoder-id="p25"`, `data-decoder-id="dsd-fme"`, `id="view-relay"`, `id="relay-start"`, `id="relay-streams"`, `id="relay-audio-device"`} {
+	for _, required := range []string{`id="live-task-overview"`, `id="live-quick-controls"`, `data-decoder-id="p25"`, `data-decoder-id="dsd-fme"`} {
 		if !strings.Contains(index, required) {
-			t.Fatalf("Live/decoder/relay UI %q is missing", required)
+			t.Fatalf("Live/decoder UI %q is missing", required)
 		}
 	}
 	appData, err := os.ReadFile(filepath.Join("..", "..", "web", "app.js"))
@@ -321,12 +280,12 @@ func TestNativeUpdaterVerifiesPackageAndPreservesUserData(t *testing.T) {
 	}
 	shell := string(shellData)
 	for _, required := range []string{
-		"api.github.com/repos/DragonKeeperAlex/GP-SDR/releases/latest",
-		"-macos-universal.zip",
-		"SHA256SUMS.txt",
-		"sha256ForFile",
-		`@"--verify", @"--deep", @"--strict"`,
-		`@"app.gp-sdr.desktop"`,
+		"release-manifest.json",
+		"updatePolicyArguments",
+		"nativeReleaseVersion",
+		`@"prepare-url"`,
+		`@"check"`,
+		`@"install"`,
 		`window.gpsdrNativeCapabilities.push('appUpdater')`,
 	} {
 		if !strings.Contains(shell, required) {
@@ -386,7 +345,7 @@ func TestMapperShowsDistinctDiscoveryAndIdentifyControls(t *testing.T) {
 	for _, required := range []string{
 		"api('/api/mapper/progress')", "renderMapperProgress()", "mapperPeakHours", "mapperDetailHTML",
 		"decipherListenSeconds", "concurrentChannels", "mapperBatchReadout", "expandedMapperFrequencies", "confirmAction", "Delete Mapper job?", "Clear Mapper results?",
-		"renderMapperRF", "state.spectra", "mapper-active-row", "setMapperResultsCollapsed", "mapper-filter-type", "mapper-filter-state", "mapper-sort", "identifyMinimumHits", "identifyMinimumOccupancy", "mapper-filter-repeated", "mapperFullyIdentified", "uploadVerifiedOnly", "visibleRecords=records.slice(0,250)", "mapper-results-more", "/api/mapper/jobs/start-all", "receiverLabel",
+		"renderMapperRF", "state.spectra", "mapper-active-row", "setMapperResultsCollapsed", "mapper-filter-type", "mapper-filter-state", "mapper-sort", "identifyMinimumHits", "identifyMinimumOccupancy", "mapper-filter-repeated", "mapperFullyIdentified", "uploadVerifiedOnly", "visibleRecords=records.slice(0,250)", "mapper-results-next", "/api/mapper/jobs/start-all", "receiverLabel",
 	} {
 		if !strings.Contains(app, required) {
 			t.Fatalf("Mapper live or expandable-detail behavior %q is missing", required)
@@ -622,7 +581,7 @@ func TestTunerShowsEffectiveReceiverControls(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := string(appData)
-	for _, required := range []string{"const appliedDevice=state.devices.find(item=>item.id===telemetry?.deviceID)", "Applied ${applied}", "LNA ${telemetry.lnaGainDB}"} {
+	for _, required := range []string{"const appliedDevice=state.devices.find(item=>item.id===telemetry?.deviceID)", "Configured ${applied}", "LNA ${telemetry.lnaGainDB}"} {
 		if !strings.Contains(app, required) {
 			t.Fatalf("effective tuner-control readout %q is missing", required)
 		}

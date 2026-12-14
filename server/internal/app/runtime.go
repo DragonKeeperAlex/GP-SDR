@@ -14,6 +14,12 @@ import (
 )
 
 type Runtime struct {
+	mapperNow           func() time.Time
+	nativeMapperEnabled bool
+	mapperCapture       func(SDRDevice, CaptureSpec, time.Duration, <-chan struct{}) ([]byte, SampleFormat, error)
+	workflowMu          sync.Mutex
+	receiverOwnership   receiverOwnership
+	analogTranscription *P25TranscriptionQueue
 	p25Transcription    *P25TranscriptionQueue
 	mediaRecovery       MediaRecoveryReport
 	mu                  sync.RWMutex
@@ -28,6 +34,8 @@ type Runtime struct {
 	active              *ScanProfile
 	stop                chan struct{}
 	p25MonitorDone      chan struct{}
+	receiverDone        chan struct{}
+	shuttingDown        bool
 	demo                bool
 	webAddress          string
 	dataDirectory       string
@@ -64,12 +72,12 @@ type Runtime struct {
 	storagePolicy       StoragePolicy
 	storageCleanup      StorageCleanupResult
 	storagePruning      bool
-	transmit            *transmitState
-	relay               *RelayRuntime
+	analysisWork        analysisWork
 	analysisMu          sync.RWMutex
 	analysisRunning     bool
 	analysisStop        chan struct{}
 	analysisStartedAt   *time.Time
+	analysisFinishedAt  *time.Time
 	analysisCompleted   int
 	analysisFailed      int
 	analysisLastError   string
@@ -83,9 +91,15 @@ type Runtime struct {
 }
 
 type mapperJobRuntime struct {
-	deviceID string
-	stop     chan struct{}
-	stopping bool
+	session   string
+	deviceKey string
+	scheduler *mapperBatchScheduler
+	preempted bool
+	release   func()
+	done      chan struct{}
+	deviceID  string
+	stop      chan struct{}
+	stopping  bool
 }
 
 func NewRuntime(dataDirectory, webAddress string, demo bool) (*Runtime, error) {
@@ -119,10 +133,11 @@ func NewRuntime(dataDirectory, webAddress string, demo bool) (*Runtime, error) {
 		demo: demo, webAddress: webAddress, dataDirectory: dataDirectory, transcriber: NewTranscriber(dataDirectory), learning: learning, localAI: localAI, rfClassifier: loadRFClassifier(dataDirectory), op25: &OP25Manager{}, mapperJobs: make(map[string]*mapperJobRuntime),
 		radioReference: newRadioReferenceClient(), audioHub: NewAudioHub(), calibrations: calibrations,
 		characterization: NewCharacterizationManager(dataDirectory), deviceSpectra: make(map[string]SpectrumSnapshot)}
-	runtimeState.transmit = newTransmitState()
 	runtimeState.deepQueue = NewDeepAnalysisQueue(dataDirectory, localAI)
+	if err := runtimeState.recoverQueuedLiveAnalysis(); err != nil {
+		return nil, fmt.Errorf("live model queue recovery: %w", err)
+	}
 	localAI.deferEvidence = func(event TransmissionEvent) error { _, _, err := runtimeState.deepQueue.Enqueue(event); return err }
-	runtimeState.relay = NewRelayRuntime(runtimeState.audioHub, dataDirectory)
 	runtimeState.op25.audioHub = runtimeState.audioHub
 	runtimeState.fpv = newFPVReceiverState(dataDirectory)
 	runtimeState.storagePolicy = loadStoragePolicy(dataDirectory)
@@ -130,6 +145,7 @@ func NewRuntime(dataDirectory, webAddress string, demo bool) (*Runtime, error) {
 	runtimeState.attachCalibrations()
 	runtimeState.installer = NewInstaller(dataDirectory, runtimeState.Refresh)
 	runtimeState.mapper = NewMapperManager(dataDirectory, events)
+	runtimeState.nativeMapperEnabled = nativeMapperEnabled()
 	runtimeState.localDatabase = NewLocalDatabaseManager(dataDirectory, profiles)
 	runtimeState.rangeSync, err = NewRangeSyncManager(dataDirectory, profiles)
 	if err != nil {
@@ -156,6 +172,9 @@ func NewRuntime(dataDirectory, webAddress string, demo bool) (*Runtime, error) {
 	if err := runtimeState.recoverP25CallSpools(); err != nil {
 		runtimeState.setRuntimeError("P25 checkpoint recovery: " + err.Error())
 	}
+	runtimeState.analogTranscription = newTranscriptionQueue(dataDirectory, "analog-transcription-queue.json", events, runtimeState.transcribeP25File, analogTranscriptionEligible, true)
+	runtimeState.analogTranscription.onComplete = runtimeState.p25Transcription.onComplete
+	go runtimeState.analogTranscription.run(context.Background())
 	go runtimeState.p25Transcription.run(context.Background())
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
@@ -164,18 +183,23 @@ func NewRuntime(dataDirectory, webAddress string, demo bool) (*Runtime, error) {
 			runtimeState.ProcessDeepAnalysis(context.Background(), 1)
 		}
 	}()
+	runtimeState.recoverNativeMapperPlans()
 	return runtimeState, nil
 }
 
 func (r *Runtime) LocalAIStatus() LocalAIStatus {
-	status := r.localAI.Status()
-	if r.deepQueue != nil {
-		status.RemoteQueue = r.deepQueue.summary()
-	}
+	return r.withModelWorkStatus(r.localAI.Status())
+}
+
+func (r *Runtime) withModelWorkStatus(status LocalAIStatus) LocalAIStatus {
+	status.LiveAnalysis = r.analysisWork.snapshot()
+	status.RemoteQueue = r.deepQueue.summary()
 	return status
 }
+
 func (r *Runtime) UpdateLocalAI(config LocalAIConfig) (LocalAIStatus, error) {
-	return r.localAI.Update(config)
+	status, err := r.localAI.Update(config)
+	return r.withModelWorkStatus(status), err
 }
 func (r *Runtime) LocalAIBenchmark() LocalAIBenchmarkStatus { return r.localAI.BenchmarkStatus() }
 func (r *Runtime) StartLocalAIBenchmark(models []string) (LocalAIBenchmarkStatus, error) {
@@ -235,44 +259,152 @@ func (r *Runtime) ProcessDeepAnalysis(ctx context.Context, limit int) []DeepAnal
 	r.localAI.mu.RLock()
 	config := r.localAI.config
 	r.localAI.mu.RUnlock()
-	jobs := r.deepQueue.Process(ctx, config, limit)
+	r.reconcileOrphanedAnalysis()
+	claimed := make(map[string]bool)
+	admit := func(job DeepAnalysisJob) bool {
+		if !claimed[job.Event.ID] {
+			claimed[job.Event.ID] = r.analysisWork.claim(job.Event, "retry")
+		}
+		return claimed[job.Event.ID]
+	}
+	defer func() {
+		for id, owned := range claimed {
+			if owned {
+				r.releaseAnalysis(id)
+			}
+		}
+	}()
+	jobs := r.deepQueue.process(ctx, config, limit, admit, func(job DeepAnalysisJob) *SignalIntelligence {
+		current, ok := r.Events.Get(job.Event.ID)
+		if ok && current.ModelSuggestionAt != nil && !current.ModelSuggestionAt.Before(job.CreatedAt) {
+			return current.ModelSuggestion
+		}
+		return nil
+	})
 	for _, job := range jobs {
-		if job.Status == "complete" && job.Result != nil && !job.ResultApplied {
-			if err := r.Events.UpdateAnalysis(job.Event.ID, *job.Result); err != nil {
+		if job.Status != "complete" || job.Result == nil || job.ResultApplied || !admit(job) {
+			continue
+		}
+		current, ok := r.Events.Get(job.Event.ID)
+		if !ok {
+			continue
+		}
+		finishLive := job.CompletesLive && current.AnalysisStatus == waitingForModel
+		if current.ModelSuggestionAt == nil || current.ModelSuggestionAt.Before(job.CreatedAt) || finishLive {
+			applied, err := r.Events.updateModelSuggestion(job.Event.ID, *job.Result, job.UpdatedAt, finishLive)
+			if err != nil {
+				r.setRuntimeError("Deep-analysis result: " + err.Error())
 				continue
 			}
-			if err := r.deepQueue.markApplied(job.ID); err != nil {
-				r.setRuntimeError("Deep-analysis result: " + err.Error())
+			if applied && r.mapper != nil {
+				r.mapper.setModelSuggestion(job.Event.FrequencyHz, *job.Result, job.UpdatedAt, job.Event.MapperRecordKey)
 			}
-			if r.mapper != nil {
-				r.mapper.SetSignalIntelligence(job.Event.FrequencyHz, *job.Result)
+		}
+		if err := r.deepQueue.markApplied(job.ID); err != nil {
+			r.setRuntimeError("Deep-analysis acknowledgement: " + err.Error())
+			continue
+		}
+		// Retry results and their acknowledgement are durable before cleanup.
+		// Recovery after an interrupted cleanup retains the input.
+		if job.CompletesLive && (finishLive || (current.AnalysisCompletedAt != nil && current.AnalysisCompletedAt.Equal(job.UpdatedAt))) {
+			if err := r.finalizeDeferredEvidence(job.Event); err != nil {
+				r.setRuntimeError("Deep-analysis retention: " + err.Error())
 			}
 		}
 	}
-	return jobs
+	return r.deepQueue.List()
 }
-func (r *Runtime) DiscardDeepAnalysis(id string) error { return r.deepQueue.Discard(id) }
+
+func (r *Runtime) recoverQueuedLiveAnalysis() error {
+	for _, job := range r.deepQueue.List() {
+		if !job.CompletesLive {
+			continue
+		}
+		current, ok := r.Events.Get(job.Event.ID)
+		if !ok {
+			continue
+		}
+		if job.Status == "discarded" && current.AnalysisStatus == waitingForModel && !r.deepQueue.hasLiveJob(current.ID) {
+			if err := r.Events.UpdateAnalysisStatus(current.ID, "pending", "Model retry was discarded; input preserved"); err != nil {
+				return err
+			}
+		}
+		if job.Status != "discarded" && !job.ResultApplied && current.AnalysisStatus == "pending" {
+			if err := r.Events.UpdateAnalysisStatus(current.ID, waitingForModel, "Recovering saved model retry"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) DiscardDeepAnalysis(id string) error {
+	for _, job := range r.deepQueue.List() {
+		if job.ID != id || !job.CompletesLive {
+			continue
+		}
+		if !r.analysisWork.claim(job.Event, "discard") {
+			return errors.New("analysis is active; retry discarding after it finishes")
+		}
+		defer r.releaseAnalysis(job.Event.ID)
+		if err := r.deepQueue.Discard(id); err != nil {
+			return err
+		}
+		current, ok := r.Events.Get(job.Event.ID)
+		if ok && current.AnalysisStatus == waitingForModel {
+			return r.Events.UpdateAnalysisStatus(current.ID, "pending", "Model retry discarded; input preserved")
+		}
+		return nil
+	}
+	return r.deepQueue.Discard(id)
+}
 
 func (r *Runtime) RangeSyncStatus() RangeSyncStatus               { return r.rangeSync.Status() }
 func (r *Runtime) CharacterizationStatus() CharacterizationStatus { return r.characterization.Status() }
 func (r *Runtime) StartCharacterization(request CharacterizationRequest) (CharacterizationStatus, error) {
-	r.mu.RLock()
-	busy := r.running || len(r.mapperJobs) > 0
-	devices := append([]SDRDevice(nil), r.devices...)
-	r.mu.RUnlock()
-	if busy {
-		return r.characterization.Status(), errors.New("stop Tuner, scanning, P25, and Mapper jobs before starting a receiver characterization")
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
+	devices := r.Devices()
+	selected := []SDRDevice{}
+	for _, id := range request.DeviceIDs {
+		for _, d := range devices {
+			if d.ID == id {
+				selected = append(selected, d)
+				break
+			}
+		}
 	}
-	return r.characterization.Start(devices, request, r.calibrations)
+	if len(selected) != len(request.DeviceIDs) {
+		return r.characterization.Status(), errors.New("one or more selected receivers are unavailable")
+	}
+	release, err := r.reserveReceivers("Characterization", selected)
+	if err != nil {
+		return r.characterization.Status(), err
+	}
+	status, err := r.characterization.start(devices, request, r.calibrations, release)
+	if err != nil {
+		release()
+		return status, err
+	}
+	return status, nil
 }
-func (r *Runtime) StopCharacterization() CharacterizationStatus { return r.characterization.Stop() }
-func (r *Runtime) ClearCharacterization() error                 { return r.characterization.Clear() }
-func (r *Runtime) CharacterizationCSV() ([]byte, error)         { return r.characterization.CSV() }
+func (r *Runtime) StopCharacterization() CharacterizationStatus {
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
+	if r.characterization == nil {
+		return CharacterizationStatus{}
+	}
+	return r.characterization.Stop()
+}
+func (r *Runtime) ClearCharacterization() error         { return r.characterization.Clear() }
+func (r *Runtime) CharacterizationCSV() ([]byte, error) { return r.characterization.CSV() }
 func (r *Runtime) UpdateRangeSync(config RangeSyncConfig) (RangeSyncStatus, error) {
 	return r.rangeSync.Update(config)
 }
 func (r *Runtime) SyncRangesNow() RangeSyncStatus { return r.rangeSync.SyncNow() }
-func (r *Runtime) MapperStatus() MapperStatus     { return r.mapper.Status() }
+func (r *Runtime) MapperStatus(includeRecords ...bool) MapperStatus {
+	return r.mapper.Status(includeRecords...)
+}
 func (r *Runtime) MapperProgress() MapperProgress { return r.mapper.Progress() }
 func (r *Runtime) MapperJobs() []MapperJob        { return r.mapper.Jobs() }
 func (r *Runtime) MapperJob(id string) (MapperJob, bool) {
@@ -288,8 +420,21 @@ func (r *Runtime) ScanLocalDatabase() LocalDatabaseStatus { return r.localDataba
 func (r *Runtime) UpdateMapper(config MapperConfig) (MapperStatus, error) {
 	return r.mapper.Update(config)
 }
-func (r *Runtime) SaveMapperJob(job MapperJob) (MapperJob, error) { return r.mapper.SaveJob(job) }
+func (r *Runtime) SaveMapperJob(job MapperJob) (MapperJob, error) {
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
+	r.mu.RLock()
+	_, running := r.mapperJobs[strings.TrimSpace(job.ID)]
+	r.mu.RUnlock()
+	if running {
+		return MapperJob{}, errors.New("stop this Mapper job before editing it")
+	}
+	return r.mapper.SaveJob(job)
+}
+
 func (r *Runtime) DeleteMapperJob(id string) error {
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
 	r.mu.RLock()
 	_, running := r.mapperJobs[id]
 	r.mu.RUnlock()
@@ -300,6 +445,15 @@ func (r *Runtime) DeleteMapperJob(id string) error {
 }
 
 func (r *Runtime) StartMapperJob(id string) (MapperStatus, error) {
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
+	return r.startMapperJobLocked(strings.TrimSpace(id))
+}
+
+func (r *Runtime) startMapperJobLocked(id string) (MapperStatus, error) {
+	if err := r.mapper.recoveryError(); err != nil {
+		return r.mapper.Status(), err
+	}
 	if r.characterization != nil && r.characterization.Status().Running {
 		return r.mapper.Status(), errors.New("this receiver is being characterized; stop the calibration lab first")
 	}
@@ -308,6 +462,10 @@ func (r *Runtime) StartMapperJob(id string) (MapperStatus, error) {
 		return r.mapper.Status(), ErrNotFound
 	}
 	r.mu.Lock()
+	if r.shuttingDown {
+		r.mu.Unlock()
+		return r.mapper.Status(), errors.New("GP-SDR is shutting down")
+	}
 	if _, running := r.mapperJobs[job.ID]; running {
 		r.mu.Unlock()
 		return r.mapper.Status(), errors.New("this Mapper job is already running")
@@ -337,7 +495,42 @@ func (r *Runtime) StartMapperJob(id string) (MapperStatus, error) {
 		r.mu.Unlock()
 		return r.mapper.Status(), fmt.Errorf("%s is already in use by the Live or Tuner workspace", device.Name)
 	}
-	handle := &mapperJobRuntime{deviceID: device.ID, stop: make(chan struct{})}
+	r.mu.Unlock()
+	if r.nativeMapperEnabled {
+		if owner := r.nativeMapperIntentOwner(device, job.ID); owner != "" {
+			return r.mapper.Status(), fmt.Errorf("%s has saved native Mapper intent for job %s; stop that plan before starting another", device.Name, owner)
+		}
+	}
+	handle := &mapperJobRuntime{
+		deviceID: device.ID, deviceKey: receiverKey(device), session: NewID(), stop: make(chan struct{}), done: make(chan struct{}),
+	}
+	if len(job.Config.Ranges) != 0 {
+		if !r.nativeMapperEnabled {
+			return r.mapper.Status(), errors.New("native Mapper scheduler is disabled")
+		}
+		config, err := validateMapperScanConfig(job.Config)
+		if err != nil {
+			return r.mapper.Status(), err
+		}
+		job.Config = config
+		handle.scheduler, err = newMapperBatchScheduler(job, device)
+		if err != nil {
+			return r.mapper.Status(), err
+		}
+	}
+	release, err := r.receiverOwnership.acquire("Mapper "+job.ID, []SDRDevice{device})
+	if err != nil {
+		return r.mapper.Status(), err
+	}
+	if handle.scheduler != nil {
+		intent := &mapperIntent{Revision: handle.session, State: mapperIntentRunning}
+		if err := r.mapper.changeMapperIntent(job.ID, intent); err != nil {
+			release()
+			return r.mapper.Status(), err
+		}
+	}
+	handle.release = releaseWithRTLShutdown([]SDRDevice{device}, release)
+	r.mu.Lock()
 	r.mapperJobs[job.ID] = handle
 	r.mu.Unlock()
 	go r.mapperJobLoop(job, device, handle)
@@ -350,6 +543,9 @@ func (r *Runtime) StartMapperJob(id string) (MapperStatus, error) {
 // their observations.  Receivers already occupied by Live, Tuner, or another
 // Mapper job are skipped and reported rather than interrupting existing work.
 func (r *Runtime) StartMapperJobsAll(template MapperJob) (MapperStatus, error) {
+	if len(template.Config.Ranges) != 0 {
+		return r.mapper.Status(), errors.New("a native Mapper plan uses one pinned receiver")
+	}
 	if r.characterization != nil && r.characterization.Status().Running {
 		return r.mapper.Status(), errors.New("this receiver is being characterized; stop the calibration lab first")
 	}
@@ -543,22 +739,26 @@ func mapperJobPartitions(config MapperConfig, devices []SDRDevice) []mapperJobPa
 	return partitions
 }
 
-// mapperExclusionReason reserves receivers with known elevated noise for
-// supervised manual work. They remain available to Live and Tuner, but their
-// captures must not affect unattended discovery, identification, or data sets.
+// Mapper shares the application-wide damaged-receiver exclusion policy.
 func mapperExclusionReason(device SDRDevice) string {
-	if device.Serial == nil {
-		return ""
-	}
-	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(*device.Serial)), "c5cb") {
-		return "known elevated noise floor; use for supervised manual listening only"
-	}
-	return ""
+	return receiverExclusionReason(device)
 }
 
 func (r *Runtime) StopMapperJob(id string) MapperStatus {
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return r.mapper.Status()
+	}
+	if err := r.mapper.changeMapperIntent(id, &mapperIntent{State: mapperIntentStopped}); err != nil {
+		r.setRuntimeError(err.Error())
+		return r.mapper.Status()
+	}
+	var done <-chan struct{}
 	r.mu.Lock()
 	if running, ok := r.mapperJobs[id]; ok {
+		done = running.done
 		if !running.stopping {
 			running.stopping = true
 			r.mapper.MarkJobStopping(id)
@@ -566,12 +766,30 @@ func (r *Runtime) StopMapperJob(id string) MapperStatus {
 		}
 	}
 	r.mu.Unlock()
+	if !waitReceiverDone(done) {
+		r.setRuntimeError("Mapper receiver release is still pending")
+	}
 	return r.mapper.Status()
 }
 
 func (r *Runtime) StopAllMapperJobs() MapperStatus {
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
+	r.mu.RLock()
+	shuttingDown := r.shuttingDown
+	r.mu.RUnlock()
+	if !shuttingDown {
+		if err := r.mapper.changeMapperIntent("", &mapperIntent{State: mapperIntentStopped}); err != nil {
+			r.setRuntimeError(err.Error())
+			return r.mapper.Status()
+		}
+	}
+	var pending []<-chan struct{}
 	r.mu.Lock()
 	for id, running := range r.mapperJobs {
+		if running.done != nil {
+			pending = append(pending, running.done)
+		}
 		if !running.stopping {
 			running.stopping = true
 			r.mapper.MarkJobStopping(id)
@@ -579,6 +797,16 @@ func (r *Runtime) StopAllMapperJobs() MapperStatus {
 		}
 	}
 	r.mu.Unlock()
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	for _, done := range pending {
+		select {
+		case <-done:
+		case <-deadline.C:
+			r.setRuntimeError("Mapper receiver release is still pending")
+			return r.mapper.Status()
+		}
+	}
 	return r.mapper.Status()
 }
 
@@ -594,24 +822,26 @@ func (r *Runtime) profileUsesDeviceLocked(deviceID string) bool {
 	return false
 }
 func (r *Runtime) UploadMapperNow() MapperStatus { return r.mapper.UploadNow() }
-func (r *Runtime) UploadMapperFrequency(frequencyHz float64) MapperStatus {
-	return r.mapper.UploadFrequency(frequencyHz)
+func (r *Runtime) UploadMapperFrequency(frequencyHz float64, recordKeys ...string) MapperStatus {
+	return r.mapper.UploadFrequency(frequencyHz, recordKeys...)
 }
 func (r *Runtime) ClearMapperRecords() MapperStatus { return r.mapper.ClearRecords() }
-func (r *Runtime) ConfirmMapperLearning(frequencyHz float64, modulation, protocol, notes string) (ConfirmedSignalSample, error) {
+func (r *Runtime) ConfirmMapperLearning(frequencyHz float64, modulation, protocol, notes string, recordKeys ...string) (ConfirmedSignalSample, error) {
 	var record *MapperFrequencyRecord
-	for _, candidate := range r.mapper.Status().Records {
-		if math.Abs(candidate.FrequencyHz-frequencyHz) < 1 {
+	for _, candidate := range r.mapper.RecordSnapshot() {
+		if math.Abs(candidate.FrequencyHz-frequencyHz) < 1 && (len(recordKeys) == 0 || recordKeys[0] == "" || candidate.ID == recordKeys[0]) {
+			if record != nil {
+				return ConfirmedSignalSample{}, errors.New("multiple locations share this frequency; select a specific observation")
+			}
 			copy := candidate
 			record = &copy
-			break
 		}
 	}
 	if record == nil {
 		return ConfirmedSignalSample{}, ErrNotFound
 	}
 	protocolName, transcript := strings.TrimSpace(record.ProtocolName), strings.TrimSpace(record.LastTranscript)
-	event := TransmissionEvent{ID: fmt.Sprintf("mapper-%.0f", record.FrequencyHz), StartedAt: record.LastSeen, FrequencyHz: record.FrequencyHz, BandwidthHz: 12_500,
+	event := TransmissionEvent{ID: "mapper-" + record.ID, Location: record.Location, MapperRecordKey: record.ID, StartedAt: record.LastSeen, FrequencyHz: record.FrequencyHz, BandwidthHz: 12_500,
 		SignalDBFS: record.StrongestDBFS, NoiseDBFS: record.NoiseDBFS, Modulation: record.Modulation, Confidence: record.Confidence, Callsigns: append([]string(nil), record.Callsigns...)}
 	if protocolName != "" {
 		event.ProtocolName = &protocolName
@@ -619,12 +849,13 @@ func (r *Runtime) ConfirmMapperLearning(frequencyHz float64, modulation, protoco
 	if transcript != "" {
 		event.Transcript = &transcript
 	}
-	if record.AnalysisSummary != "" || len(record.AnalysisEvidence) > 0 {
+	if record.AnalysisSummary != "" || len(record.AnalysisEvidence) > 0 || record.ModelSuggestion != nil {
 		event.Analysis = &SignalIntelligence{Engine: record.AnalysisEngine, Modulation: record.Modulation, SignalFamily: protocolName, Confidence: record.Confidence, Evidence: append([]string(nil), record.AnalysisEvidence...)}
 	}
 	return r.learning.Confirm(event, modulation, protocol, notes, false)
 }
-func (r *Runtime) MapperCSV() ([]byte, int, error) { return r.mapper.CSV() }
+func (r *Runtime) MapperCSV() ([]byte, int, error)      { return r.mapper.CSV() }
+func (r *Runtime) MapperCHIRPCSV() ([]byte, int, error) { return r.mapper.CHIRPCSV() }
 func (r *Runtime) SaveMapperCSV() (MapperExportResult, error) {
 	return r.mapper.SaveCSV()
 }
@@ -665,6 +896,8 @@ func (r *Runtime) DeleteRemoteReceiver(id string) error {
 }
 
 func (r *Runtime) Refresh() {
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
 	r.mu.RLock()
 	running := r.running
 	devices := append([]SDRDevice(nil), r.devices...)
@@ -676,7 +909,7 @@ func (r *Runtime) Refresh() {
 	mapperRunning := len(r.mapperJobs) > 0
 	r.mu.RUnlock()
 	characterizing := r.characterization != nil && r.characterization.Status().Running
-	if !running && !mapperRunning && !characterizing {
+	if !running && !mapperRunning && !characterizing && r.receiverOwnership.idle() {
 		// An idle persistent RTL helper still owns its USB interface. Release it
 		// before an explicit hardware refresh so rtl_test can enumerate devices.
 		shutdownLocalRTLSessions()
@@ -718,8 +951,17 @@ func (r *Runtime) attachCalibrations() {
 }
 func (r *Runtime) Devices() []SDRDevice {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return append([]SDRDevice(nil), r.devices...)
+	devices := append([]SDRDevice(nil), r.devices...)
+	r.mu.RUnlock()
+	for i := range devices {
+		devices[i].Owner = r.receiverOwnership.owner(devices[i])
+		if reason := receiverExclusionReason(devices[i]); reason != "" {
+			devices[i].Available = false
+			devices[i].ExclusionReason = reason
+			devices[i].Note = ptr(reason)
+		}
+	}
+	return devices
 }
 func (r *Runtime) Decoders() []DecoderDescriptor {
 	r.mu.RLock()
@@ -771,6 +1013,7 @@ func (r *Runtime) Status() RuntimeStatus {
 			status.Mode = "Survey · Demo source"
 		}
 		if r.active != nil {
+			status.BandWindow = r.active.Settings.BandWindow
 			status.ActiveProfileID = &r.active.ID
 			status.ActiveProfileName = &r.active.Name
 			if len(enabledP25Systems(*r.active)) > 0 && !r.demo {
@@ -863,55 +1106,34 @@ func (r *Runtime) StartOnDevice(profileID, deviceID string, controls *BandReceiv
 	// audible even when it is below the profile's event-detection threshold;
 	// this is deliberately runtime-only and never saved back to the profile.
 	profile.Settings.MonitorOpen = true
-	enabledChannels := 0
-	for _, channel := range profile.Channels {
-		if channel.Enabled {
-			enabledChannels++
-		}
-	}
-	if enabledChannels > 1 && hasReceiverRole(profile, "channelBank") {
-		for _, device := range r.devices {
-			if device.ID != deviceID {
-				continue
-			}
-			if _, _, fits := widebandSpec(profile, device); !fits {
+	if len(enabledP25Systems(profile)) == 0 && hasReceiverRole(profile, "channelBank") {
+		for _, device := range r.Devices() {
+			if device.ID == deviceID {
+				if err := receiverUsable(device); err != nil {
+					return err
+				}
 				center := 0.0
 				if controls != nil {
 					center = controls.CenterFrequencyHz
 				}
-				profile.Channels = bandMonitorWindow(profile.Channels, center, profile.Settings.SampleRateHz, device)
+				window, channels, err := deriveBandWindow(profile.Channels, center, profile.Settings.SampleRateHz, device)
+				if err != nil {
+					return err
+				}
+				profile.Channels = channels
+				profile.Ranges = nil
+				profile.Settings.BandWindow = &window
+				profile.Settings.SampleRateHz = window.AppliedRateHz
+				break
 			}
-			break
 		}
 	}
+
 	return r.startProfile(profile, nil)
 }
 
-func bandMonitorWindow(channels []ChannelDefinition, center float64, requestedRate int, device SDRDevice) []ChannelDefinition {
-	minimum, maximum := math.MaxFloat64, 0.0
-	for _, channel := range channels {
-		if channel.Enabled {
-			minimum = math.Min(minimum, channel.FrequencyHz)
-			maximum = math.Max(maximum, channel.FrequencyHz)
-		}
-	}
-	if center <= 0 {
-		center = (minimum + maximum) / 2
-	}
-	rate := requestedRate
-	if rate <= 0 {
-		rate = maximumCaptureRate(device)
-	}
-	if rate <= 0 {
-		rate = 2_000_000
-	}
-	window := float64(rate) * .72
-	selected := make([]ChannelDefinition, 0)
-	for _, channel := range channels {
-		if channel.Enabled && math.Abs(channel.FrequencyHz-center) <= window/2 {
-			selected = append(selected, channel)
-		}
-	}
+func bandMonitorWindow(channels []ChannelDefinition, center float64, rate int, device SDRDevice) []ChannelDefinition {
+	_, selected, _ := deriveBandWindow(channels, center, rate, device)
 	return selected
 }
 
@@ -922,9 +1144,9 @@ func firstChannelMode(profile ScanProfile) string {
 	return profile.Channels[0].Mode
 }
 
-func (r *Runtime) Tune(request TunerRequest) error {
+func (r *Runtime) validateTunerRequest(request TunerRequest) (TunerRequest, error) {
 	if r.characterization != nil && r.characterization.Status().Running {
-		return errors.New("stop the receiver characterization before tuning")
+		return request, errors.New("stop the receiver characterization before tuning")
 	}
 	request.Mode = strings.ToLower(strings.TrimSpace(request.Mode))
 	if request.Mode == "fm" {
@@ -934,17 +1156,17 @@ func (r *Runtime) Tune(request TunerRequest) error {
 		"dmr": true, "nxdn": true, "nxdn48": true, "nxdn96": true, "d-star": true, "ysf": true, "m17": true,
 		"ads-b": true, "rtl-433": true, "pocsag": true, "acars": true, "ais": true}
 	if !validModes[request.Mode] {
-		return errors.New("Choose a supported analog or decoder mode.")
+		return request, errors.New("Choose a supported analog or decoder mode.")
 	}
 	request.Decoder = strings.ToLower(strings.TrimSpace(request.Decoder))
 	if request.Decoder == "" {
 		request.Decoder = decoderForMode(request.Mode)
 	}
 	if request.Decoder != "" && !r.decoderReady(request.Decoder) {
-		return fmt.Errorf("%s decoder is not ready; open Decoders or Hardware to install it", strings.ToUpper(request.Mode))
+		return request, fmt.Errorf("%s decoder is not ready; open Decoders or Hardware to install it", strings.ToUpper(request.Mode))
 	}
 	if !isFinitePositive(request.FrequencyHz) {
-		return errors.New("Enter a valid positive tuner frequency.")
+		return request, errors.New("Enter a valid positive tuner frequency.")
 	}
 	if request.BandwidthHz <= 0 {
 		if request.Mode == "wfm" {
@@ -953,7 +1175,8 @@ func (r *Runtime) Tune(request TunerRequest) error {
 			request.BandwidthHz = 12_500
 		}
 	}
-	deviceID := strings.TrimSpace(request.DeviceID)
+	request.DeviceID = strings.TrimSpace(request.DeviceID)
+	deviceID := request.DeviceID
 	if request.IQGain == 0 {
 		request.IQGain = 1
 	}
@@ -974,27 +1197,36 @@ func (r *Runtime) Tune(request TunerRequest) error {
 		}
 	}
 	if request.GainDB < 0 || request.GainDB > 62 {
-		return errors.New("Tuner gain must be between 0 and 62 dB.")
+		return request, errors.New("Tuner gain must be between 0 and 62 dB.")
 	}
 	if request.LNAGainDB < 0 || request.LNAGainDB > 40 || request.LNAGainDB%8 != 0 {
-		return errors.New("HackRF LNA gain must be 0 to 40 dB in 8 dB steps.")
+		return request, errors.New("HackRF LNA gain must be 0 to 40 dB in 8 dB steps.")
 	}
 	if request.VGAGainDB < 0 || request.VGAGainDB > 62 || request.VGAGainDB%2 != 0 {
-		return errors.New("HackRF VGA gain must be 0 to 62 dB in 2 dB steps.")
+		return request, errors.New("HackRF VGA gain must be 0 to 62 dB in 2 dB steps.")
 	}
 	if request.PPMCorrection < -200 || request.PPMCorrection > 200 {
-		return errors.New("Frequency correction must be between -200 and 200 PPM.")
+		return request, errors.New("Frequency correction must be between -200 and 200 PPM.")
 	}
 	if request.IQGain < .5 || request.IQGain > 1.5 || request.IQPhase < -20 || request.IQPhase > 20 {
-		return errors.New("IQ gain or phase correction is outside the supported range.")
+		return request, errors.New("IQ gain or phase correction is outside the supported range.")
 	}
 	if request.SquelchDB < 0 || request.SquelchDB > 60 {
-		return errors.New("Squelch must be between 0 and 60 dB above the noise floor.")
+		return request, errors.New("Squelch must be between 0 and 60 dB above the noise floor.")
 	}
 	if request.NoiseReduction != "" && request.NoiseReduction != "off" && request.NoiseReduction != "voice" && request.NoiseReduction != "strong" {
-		return errors.New("Noise reduction must be Off, Voice, or Strong.")
+		return request, errors.New("Noise reduction must be Off, Voice, or Strong.")
 	}
-	if request.LockCenter {
+	return request, nil
+}
+
+func (r *Runtime) Tune(request TunerRequest) error {
+	request, err := r.validateTunerRequest(request)
+	if err != nil {
+		return err
+	}
+	deviceID := request.DeviceID
+	if request.LockCenter && request.MapperTakeoverRevision == "" {
 		updated, err := r.trySoftwareTune(request)
 		if err != nil {
 			return err
@@ -1069,18 +1301,41 @@ func downsampleSpectrum(source []float64, maxBins int) []float64 {
 }
 
 func (r *Runtime) startProfile(profile ScanProfile, tuner *TunerRequest) error {
-	r.Stop()
-	if profile.Settings.MaxRecordingDays > 0 {
-		go func(days int) {
-			if _, err := pruneExpiredRecordings(r.dataDirectory, days, time.Now()); err != nil {
-				r.setRuntimeError("Recording cleanup: " + err.Error())
-			}
-		}(profile.Settings.MaxRecordingDays)
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
+	r.mu.RLock()
+	closing := r.shuttingDown
+	r.mu.RUnlock()
+	if closing {
+		return errors.New("GP-SDR is shutting down")
 	}
+	validModes := map[string]bool{"": true, "auto": true, "am": true, "nfm": true, "wfm": true, "fm": true, "digital": true, "p25": true, "dmr": true, "nxdn": true, "nxdn48": true, "nxdn96": true, "d-star": true, "ysf": true, "m17": true, "ads-b": true, "rtl-433": true, "pocsag": true, "acars": true, "ais": true}
+	for _, ch := range profile.Channels {
+		if ch.Enabled && (!validModes[strings.ToLower(strings.TrimSpace(ch.Mode))] || !isFinitePositive(ch.FrequencyHz)) {
+			return fmt.Errorf("unsupported channel mode or frequency: %s", ch.Name)
+		}
+	}
+	for _, scanRange := range profile.Ranges {
+		if scanRange.Enabled && (!isFinitePositive(scanRange.StartHz) || !isFinitePositive(scanRange.EndHz) || !isFinitePositive(scanRange.StepHz) || scanRange.StartHz > scanRange.EndHz || !validModes[strings.ToLower(scanRange.PreferredMode)]) {
+			return fmt.Errorf("unsupported scan range: %s", scanRange.Name)
+		}
+	}
+	devices := r.Devices()
 	plan := r.buildPlan(profile)
 	for _, item := range plan {
 		if item.State == "conflict" {
 			return fmt.Errorf("receiver assignment conflict for %s: %s", firstNonEmpty(item.Role, item.AssignmentID), item.Note)
+		}
+	}
+	var takeover mapperTakeover
+	if tuner != nil && tuner.MapperTakeoverRevision != "" {
+		var err error
+		takeover, err = r.mapperTakeoverFor(*tuner)
+		if err != nil {
+			return err
+		}
+		if takeover.preview.Revision != tuner.MapperTakeoverRevision {
+			return errMapperTakeoverConflict
 		}
 	}
 	liveDevices := make([]SDRDevice, 0)
@@ -1092,10 +1347,10 @@ func (r *Runtime) startProfile(profile ScanProfile, tuner *TunerRequest) error {
 			if item.DeviceID == nil || item.State != "assigned" {
 				continue
 			}
-			for index := range r.devices {
-				if r.devices[index].ID == *item.DeviceID && r.devices[index].Connected && r.devices[index].Available && !seenDevices[r.devices[index].ID] {
-					liveDevices = append(liveDevices, r.devices[index])
-					seenDevices[r.devices[index].ID] = true
+			for index := range devices {
+				if devices[index].ID == *item.DeviceID && devices[index].Connected && devices[index].Available && !seenDevices[devices[index].ID] {
+					liveDevices = append(liveDevices, devices[index])
+					seenDevices[devices[index].ID] = true
 					break
 				}
 			}
@@ -1110,20 +1365,66 @@ func (r *Runtime) startProfile(profile ScanProfile, tuner *TunerRequest) error {
 		}
 		r.mu.RUnlock()
 		for _, device := range liveDevices {
-			if jobID := mapperOwners[device.ID]; jobID != "" {
+			if jobID := mapperOwners[device.ID]; jobID != "" && jobID != takeover.preview.JobID {
 				return fmt.Errorf("%s is assigned to Mapper job %s; stop that job or choose another receiver", device.Name, jobID)
 			}
 		}
 		if !useP25 && len(surveyTargets(profile)) == 0 {
 			return errors.New("This profile has no AM, NFM, WFM, or automatic scan targets.")
 		}
-		if !useP25 && hasReceiverRole(profile, "channelBank") {
+		if !useP25 && (hasReceiverRole(profile, "channelBank") || (len(profile.Ranges) == 0 && len(surveyTargets(profile)) == 1)) {
 			_, _, useWideband = widebandSpec(profile, liveDevices[0])
 		}
-		if useP25 {
-			if err := r.op25.Start(profile, plan, r.devices, r.dataDirectory); err != nil {
-				return err
-			}
+	}
+	// Reject invalid requests before releasing the current session. Age retention
+	// is a global storage-policy operation, never a side effect of profile Start.
+	if !useP25 && len(surveyTargets(profile)) == 0 {
+		return errors.New("This profile has no supported enabled scan targets in the selected window.")
+	}
+	if useP25 && !r.demo {
+		if err := preflightP25(profile, plan, devices); err != nil {
+			return err
+		}
+	}
+	reservedDevices := assignedDevices(plan, r.Devices())
+	if len(reservedDevices) == 0 {
+		return errors.New("no eligible unreserved receiver is available for this profile")
+	}
+	ignore := ""
+	r.mu.RLock()
+	if r.running {
+		ignore = "Live / Tuner / P25"
+	}
+	r.mu.RUnlock()
+	if takeover.handle != nil {
+		ignore = "Mapper " + takeover.preview.JobID
+	}
+	if err := r.receiverOwnership.check(reservedDevices, ignore); err != nil {
+		return err
+	}
+	var manualDone <-chan struct{}
+	if takeover.handle != nil {
+		if err := r.pauseMapperForTakeover(takeover); err != nil {
+			return err
+		}
+		var releasedAt time.Time
+		defer func() { go r.resumeMapperAfterTakeover(takeover, manualDone, releasedAt) }()
+		if !waitReceiverDone(takeover.handle.done) {
+			return errMapperTakeoverConflict
+		}
+		releasedAt = r.mapperTime()
+	}
+	if !r.stopProfile() {
+		return errors.New("previous receiver session has not confirmed release")
+	}
+	release, err := r.reserveReceivers("Live / Tuner / P25", reservedDevices)
+	if err != nil {
+		return err
+	}
+	if useP25 && !r.demo {
+		if err := r.op25.Start(profile, plan, devices, r.dataDirectory); err != nil {
+			release()
+			return err
 		}
 	}
 	now := time.Now()
@@ -1159,28 +1460,51 @@ func (r *Runtime) startProfile(profile ScanProfile, tuner *TunerRequest) error {
 		p25Done = make(chan struct{})
 		r.p25MonitorDone = p25Done
 	}
+	var receiverDone chan struct{}
+	if !useP25 || r.demo {
+		receiverDone = make(chan struct{})
+		r.receiverDone = receiverDone
+		manualDone = receiverDone
+	}
 	tunerUpdates := r.tunerUpdates
 	demo := r.demo
 	r.mu.Unlock()
 	if demo {
-		go r.simulationLoop(stop)
+		go func() { defer close(receiverDone); defer release(); r.simulationLoop(stop) }()
 	} else if useP25 {
-		go func() { defer close(p25Done); r.p25MonitorLoop(stop, profile) }()
-	} else if tuner != nil {
-		go r.tunerLoop(stop, profile, liveDevices[0], *tuner, tunerUpdates)
-	} else if !useP25 && len(liveDevices) > 1 {
-		for index, device := range liveDevices {
-			partition := partitionScanProfile(profile, index, len(liveDevices))
-			if _, _, wide := widebandSpec(partition, device); useWideband && wide {
-				go r.widebandBankLoop(stop, partition, device)
-			} else {
-				go r.liveSurveyLoop(stop, partition, device)
+		go func() { defer close(p25Done); defer release(); defer r.op25.Stop(); r.p25MonitorLoop(stop, profile) }()
+	} else {
+		go func() {
+			defer func() {
+				r.mu.Lock()
+				if r.stop == stop {
+					r.running = false
+					r.tuning = false
+					r.startedAt = nil
+				}
+				r.mu.Unlock()
+				release()
+				close(receiverDone)
+			}()
+			if tuner != nil {
+				r.tunerLoop(stop, profile, liveDevices[0], *tuner, tunerUpdates)
+				return
 			}
-		}
-	} else if !useP25 && useWideband {
-		go r.widebandBankLoop(stop, profile, liveDevices[0])
-	} else if !useP25 {
-		go r.liveSurveyLoop(stop, profile, liveDevices[0])
+			var workers sync.WaitGroup
+			for index, device := range liveDevices {
+				partition := partitionScanProfile(profile, index, len(liveDevices))
+				workers.Add(1)
+				go func(device SDRDevice, partition ScanProfile) {
+					defer workers.Done()
+					if _, _, wide := widebandSpec(partition, device); useWideband && wide {
+						r.widebandBankLoop(stop, partition, device)
+					} else {
+						r.liveSurveyLoop(stop, partition, device)
+					}
+				}(device, partition)
+			}
+			workers.Wait()
+		}()
 	}
 	return nil
 }
@@ -1267,15 +1591,14 @@ func hasReceiverRole(profile ScanProfile, role string) bool {
 	return false
 }
 func (r *Runtime) Stop() {
-	if r.relay != nil {
-		r.relay.Stop()
-	}
-	if r.transmit != nil {
-		r.StopTransmit()
-	}
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
+	r.stopProfile()
+}
+func (r *Runtime) stopProfile() bool {
 	r.mu.Lock()
 	done := r.p25MonitorDone
-	r.p25MonitorDone = nil
+	receiverDone := r.receiverDone
 	if r.stop != nil {
 		close(r.stop)
 		r.stop = nil
@@ -1295,13 +1618,23 @@ func (r *Runtime) Stop() {
 	if r.op25 != nil {
 		r.op25.Stop()
 	}
+	if receiverDone != nil {
+		select {
+		case <-receiverDone:
+		case <-time.After(15 * time.Second):
+			r.setRuntimeError("Receiver recording finalization is still waiting on storage.")
+			return false
+		}
+	}
 	if done != nil {
 		select {
 		case <-done:
 		case <-time.After(15 * time.Second):
 			r.setRuntimeError("P25 recording finalization is still waiting on storage.")
+			return false
 		}
 	}
+	return true
 }
 
 func (r *Runtime) updateReceiverTelemetry(telemetry ReceiverTelemetry, analysis *SignalIntelligence) {
@@ -1392,7 +1725,7 @@ func (r *Runtime) TranscriptionStatus() TranscriptionStatus {
 
 func (r *Runtime) buildPlan(profile ScanProfile) []ReceiverPlanItem {
 	connected := make([]SDRDevice, 0)
-	for _, d := range r.devices {
+	for _, d := range r.Devices() {
 		if d.Connected && d.Available {
 			connected = append(connected, d)
 		}
@@ -1402,9 +1735,15 @@ func (r *Runtime) buildPlan(profile ScanProfile) []ReceiverPlanItem {
 	for _, assignment := range profile.DeviceAssignments {
 		item := ReceiverPlanItem{AssignmentID: assignment.ID, Role: assignment.Role, Target: assignment.Target, DeviceID: assignment.DeviceID, State: "waiting", Note: "No compatible receiver is connected."}
 		if assignment.DeviceID != nil {
+			for _, d := range r.Devices() {
+				if d.ID == *assignment.DeviceID && receiverExclusionReason(d) != "" {
+					item.State = "conflict"
+					item.Note = receiverExclusionReason(d)
+				}
+			}
 			for _, d := range connected {
 				if d.ID == *assignment.DeviceID {
-					if used[d.ID] {
+					if used[receiverKey(d)] {
 						item.State = "conflict"
 						item.Note = "Pinned receiver is already assigned to another role."
 						break
@@ -1413,19 +1752,19 @@ func (r *Runtime) buildPlan(profile ScanProfile) []ReceiverPlanItem {
 					item.DeviceName = &name
 					item.State = "assigned"
 					item.Note = "Pinned by profile."
-					used[d.ID] = true
+					used[receiverKey(d)] = true
 					break
 				}
 			}
 		} else {
 			for _, d := range connected {
-				if !used[d.ID] {
+				if !used[receiverKey(d)] && (d.Owner == "" || d.Owner == "Live / Tuner / P25") {
 					id, name := d.ID, d.Name
 					item.DeviceID = &id
 					item.DeviceName = &name
 					item.State = "assigned"
 					item.Note = "Assigned automatically."
-					used[d.ID] = true
+					used[receiverKey(d)] = true
 					break
 				}
 			}
@@ -1495,23 +1834,17 @@ func p25MixerID(talkgroupID uint32) string {
 }
 
 func p25ProfileMixer(profile ScanProfile) []MixerChannel {
-	items := make([]MixerChannel, 0)
-	seen := make(map[uint32]bool)
+	items := []MixerChannel{}
 	for _, system := range enabledP25Systems(profile) {
-		for _, talkgroup := range system.Talkgroups {
-			id := uint32(talkgroup.ID)
-			if id == 0 || seen[id] {
+		for _, tg := range system.Talkgroups {
+			if tg.ID <= 0 {
 				continue
 			}
-			seen[id] = true
-			name := talkgroup.Name
-			if strings.TrimSpace(name) == "" {
-				name = fmt.Sprintf("Talkgroup %d", id)
-			}
-			channel := ChannelDefinition{ID: p25MixerID(id), Name: name, Mode: "p25", Enabled: talkgroup.Enabled, Priority: 5, BandwidthHz: 12_500}
-			systemName, talkgroupID := system.Name, id
-			items = append(items, MixerChannel{ID: channel.ID, Kind: "talkgroup", Channel: channel, SystemName: &systemName,
-				TalkgroupID: &talkgroupID, Encrypted: talkgroup.Encrypted, Muted: talkgroup.Encrypted || !talkgroup.Enabled, Volume: .8})
+			id := uint32(tg.ID)
+			name := firstNonEmpty(tg.Name, fmt.Sprintf("Talkgroup %d", id))
+			key := p25ScopedMixerID(profile, system.ID, id)
+			channel := ChannelDefinition{ID: key, Name: name, Mode: "p25", Enabled: tg.Enabled, Priority: 5, BandwidthHz: 12500}
+			items = append(items, MixerChannel{ID: key, P25SystemKey: system.ID, Kind: "talkgroup", Channel: channel, SystemName: ptr(system.Name), TalkgroupID: ptr(id), Encrypted: tg.Encrypted, Muted: tg.Encrypted || !tg.Enabled, Volume: .8})
 		}
 	}
 	return items
@@ -1625,130 +1958,121 @@ func p25CallKey(call P25ActiveCall) string {
 	if call.TDMASlot != nil {
 		slot = *call.TDMASlot
 	}
-	return fmt.Sprintf("%s:%d:%d:%d:%s:%d:%d", call.Grant.System, call.Grant.GroupID, call.Grant.FrequencyHz, call.StreamIndex, call.DeviceSerial, slot, call.StartedAt.UnixNano())
+	return fmt.Sprintf("%s:%s:%d:%d:%d:%s:%d:%d", p25AttributionKey(call), call.Grant.System, call.Grant.GroupID, call.Grant.FrequencyHz, call.StreamIndex, call.DeviceSerial, slot, call.StartedAt.UnixNano())
 }
 
 func (r *Runtime) syncP25Mixer(profile ScanProfile, talkgroups []P25TalkgroupState, calls []P25ActiveCall) {
-	known := make(map[uint32]bool)
-	for _, item := range talkgroups {
-		known[item.ID] = true
-	}
-	for _, call := range calls {
-		if call.Talkgroup != nil && !known[call.Grant.GroupID] {
-			talkgroups = append(talkgroups, *call.Talkgroup)
-			known[call.Grant.GroupID] = true
-		}
-	}
-	r.op25.mu.Lock()
-	streamCount := len(r.op25.audioSockets)
-	if r.op25.taggedTalkgroupAudio {
-		streamCount = 0
-	}
-	r.op25.mu.Unlock()
-	r.mu.Lock()
-	for index := 0; index < streamCount; index++ {
-		id := fmt.Sprintf("p25-stream-%d", index)
-		exists := false
-		for _, item := range r.mixer {
-			if item.ID == id {
-				exists = true
-				break
-			}
-		}
-		if !exists {
-			channel := ChannelDefinition{ID: id, Name: fmt.Sprintf("OP25 receiver audio %d", index+1), Mode: "p25", Enabled: true, BandwidthHz: 12500}
-			r.mixer = append(r.mixer, MixerChannel{ID: id, Kind: "channel", Channel: channel, Volume: .8})
-		}
-	}
-	r.mu.Unlock()
-	type talkgroupHistory struct {
+	type historyItem struct {
 		count int
 		last  time.Time
 	}
-	history := make(map[uint32]talkgroupHistory)
+	history := map[string]historyItem{}
 	for _, event := range r.Events.Recent(2000) {
-		if event.TalkgroupID == nil || *event.TalkgroupID == 0 {
+		if event.TalkgroupID == nil {
 			continue
 		}
-		item := history[*event.TalkgroupID]
-		item.count++
-		if event.StartedAt.After(item.last) {
-			item.last = event.StartedAt
+		system, ok := p25SystemEntry(profile, stringValue(event.SystemName))
+		if !ok {
+			continue
 		}
-		history[*event.TalkgroupID] = item
-	}
-	active := make(map[uint32]P25ActiveCall)
-	for _, call := range calls {
-		if call.Grant.GroupID != 0 {
-			active[call.Grant.GroupID] = call
+		if event.P25Identity != nil && event.P25Identity.ProfileSystemID != "" && event.P25Identity.ProfileSystemID != system.ID {
+			continue
 		}
+		key := p25ScopedMixerID(profile, system.ID, *event.TalkgroupID)
+		h := history[key]
+		h.count++
+		if event.StartedAt.After(h.last) {
+			h.last = event.StartedAt
+		}
+		history[key] = h
 	}
-	defaultSystem := "P25"
-	if systems := enabledP25Systems(profile); len(systems) > 0 {
-		defaultSystem = systems[0].Name
+	streamCount := 0
+	tagged := false
+	if r.op25 != nil {
+		r.op25.mu.Lock()
+		streamCount = len(r.op25.audioSockets)
+		tagged = r.op25.taggedTalkgroupAudio
+		r.op25.mu.Unlock()
 	}
 	r.mu.Lock()
-	byID := make(map[uint32]int)
-	for index := range r.mixer {
-		if r.mixer[index].TalkgroupID != nil {
-			r.mixer[index].Active = false
-			r.mixer[index].Level = 0
-			byID[*r.mixer[index].TalkgroupID] = index
+	byID := map[string]int{}
+	for i := range r.mixer {
+		byID[r.mixer[i].ID] = i
+		if r.mixer[i].TalkgroupID != nil {
+			r.mixer[i].Active = false
+			r.mixer[i].Level = 0
 		}
 	}
-	for _, talkgroup := range talkgroups {
-		index, exists := byID[talkgroup.ID]
-		if !exists {
-			name := talkgroup.AlphaTag
-			if name == "" {
-				name = fmt.Sprintf("Talkgroup %d", talkgroup.ID)
-			}
-			id, systemName := talkgroup.ID, defaultSystem
-			channel := ChannelDefinition{ID: p25MixerID(id), Name: name, Mode: "p25", Enabled: true, Priority: talkgroup.Priority, BandwidthHz: 12_500}
-			r.mixer = append(r.mixer, MixerChannel{ID: channel.ID, Kind: "talkgroup", Channel: channel, SystemName: &systemName,
-				TalkgroupID: &id, Discovered: talkgroup.Discovered, Muted: talkgroup.Mute || talkgroup.Lockout, Volume: .8})
+	ensure := func(system P25SystemConfig, id uint32, name string, encrypted, muted bool) int {
+		key := p25ScopedMixerID(profile, system.ID, id)
+		index, ok := byID[key]
+		if !ok {
+			ch := ChannelDefinition{ID: key, Name: firstNonEmpty(name, fmt.Sprintf("Talkgroup %d", id)), Mode: "p25", Enabled: true, Priority: 5, BandwidthHz: 12500}
+			r.mixer = append(r.mixer, MixerChannel{ID: key, Kind: "talkgroup", Channel: ch, P25SystemKey: system.ID, SystemName: ptr(system.Name), TalkgroupID: ptr(id), Encrypted: encrypted, Muted: muted || encrypted, Volume: .8, Discovered: true})
 			index = len(r.mixer) - 1
-			byID[id] = index
+			byID[key] = index
 		}
-		item := history[talkgroup.ID]
-		r.mixer[index].EventCount = item.count
-		if !item.last.IsZero() {
-			last := item.last
-			r.mixer[index].LastHeardAt = &last
+		item := &r.mixer[index]
+		h := history[key]
+		item.EventCount = h.count
+		if !h.last.IsZero() {
+			item.LastHeardAt = ptr(h.last)
 		}
-		if call, ok := active[talkgroup.ID]; ok {
-			r.mixer[index].Active = true
-			r.mixer[index].Level = .72
-			r.mixer[index].Encrypted = call.Grant.Encrypted
-			last := call.LastHeardAt
-			if last.IsZero() {
-				last = call.StartedAt
+		return index
+	}
+	for _, tg := range talkgroups {
+		if tg.ID == 0 {
+			continue
+		}
+		system, ok := p25SystemEntry(profile, tg.Group)
+		if !ok {
+			continue
+		}
+		ensure(system, tg.ID, tg.AlphaTag, tg.Lockout, tg.Mute)
+	}
+	for _, call := range calls {
+		system, ok := p25SystemEntry(profile, call.Grant.System)
+		if !ok || call.Grant.GroupID == 0 {
+			continue
+		}
+		name := ""
+		if call.Talkgroup != nil {
+			name = call.Talkgroup.AlphaTag
+		}
+		i := ensure(system, call.Grant.GroupID, name, call.Grant.Encrypted, call.Grant.Encrypted)
+		r.mixer[i].Active = call.Following
+		r.mixer[i].Level = .72
+		r.mixer[i].Encrypted = call.Grant.Encrypted
+		r.mixer[i].Channel.FrequencyHz = float64(call.Grant.FrequencyHz)
+		last := call.LastHeardAt
+		if last.IsZero() {
+			last = call.StartedAt
+		}
+		r.mixer[i].LastHeardAt = &last
+	}
+	if !tagged {
+		for i := 0; i < streamCount; i++ {
+			id := fmt.Sprintf("p25-stream-%d", i)
+			if _, exists := byID[id]; !exists {
+				ch := ChannelDefinition{ID: id, Name: fmt.Sprintf("OP25 receiver audio %d", i+1), Mode: "p25", Enabled: true, BandwidthHz: 12500}
+				r.mixer = append(r.mixer, MixerChannel{ID: id, Kind: "channel", Channel: ch, Volume: .8})
 			}
-			r.mixer[index].LastHeardAt = &last
-			if call.Grant.System != "" {
-				systemName := call.Grant.System
-				r.mixer[index].SystemName = &systemName
-			}
-		} else {
-			r.mixer[index].Active = false
-			r.mixer[index].Level = 0
 		}
 	}
-	feeds := make([]struct {
-		id      uint32
-		channel string
-	}, 0, len(byID))
-	for id, index := range byID {
-		feeds = append(feeds, struct {
-			id      uint32
-			channel string
-		}{id: id, channel: r.mixer[index].ID})
+	feeds := []MixerChannel{}
+	for _, item := range r.mixer {
+		if item.TalkgroupID != nil {
+			feeds = append(feeds, item)
+		}
 	}
 	r.mu.Unlock()
-	for _, feed := range feeds {
-		r.op25.EnsureAudio(feed.id, feed.channel, r.audioHub)
+	if r.op25 != nil {
+		for _, item := range feeds {
+			r.op25.EnsureAudio(*item.TalkgroupID, item.ID, r.audioHub)
+		}
 	}
 }
+
 func clamp(value, min, max float64) float64 {
 	if value < min {
 		return min
@@ -1875,3 +2199,44 @@ func (r *Runtime) generateDemo() {
 }
 
 var errInvalidRequest = errors.New("invalid request")
+
+// ShutdownRecordings drains discovery writers before the process exits and
+// persists the final scan counters/results even between periodic checkpoints.
+func (r *Runtime) ShutdownRecordings() error {
+	r.workflowMu.Lock()
+	r.mu.Lock()
+	r.shuttingDown = true
+	var pending []<-chan struct{}
+	for _, job := range r.mapperJobs {
+		if job.done != nil {
+			pending = append(pending, job.done)
+		}
+	}
+	r.mu.Unlock()
+	r.workflowMu.Unlock()
+	r.StopSpectrumAnalyzer()
+	r.StopFPV()
+	r.StopCharacterization()
+	r.StopDeferredAnalysis()
+	if r.mapper != nil {
+		r.StopAllMapperJobs()
+	}
+	r.Stop()
+	deadline := time.NewTimer(20 * time.Second)
+	defer deadline.Stop()
+	for _, done := range pending {
+		select {
+		case <-done:
+		case <-deadline.C:
+			return errors.New("discovery recording finalization timed out; partial evidence preserved")
+		}
+	}
+	if r.mapper != nil {
+		r.mapper.persistRecords()
+		r.mapper.persistJobs()
+	}
+	if !r.receiverOwnership.idle() {
+		return errors.New("receiver release is still pending; do not cut power")
+	}
+	return nil
+}

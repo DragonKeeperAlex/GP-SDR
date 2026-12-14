@@ -108,7 +108,7 @@ func uniquePhysicalDevices(devices []SDRDevice) []SDRDevice {
 		}
 	}
 	soapySeen := make(map[string]int)
-	seen := make(map[string]bool)
+	seen := make(map[string]int)
 	unique := devices[:0]
 	for _, device := range devices {
 		kind := strings.ToLower(device.Kind)
@@ -123,8 +123,14 @@ func uniquePhysicalDevices(devices []SDRDevice) []SDRDevice {
 		if device.Serial != nil && strings.TrimSpace(*device.Serial) != "" {
 			key = strings.ToLower(device.Kind) + ":" + strings.ToLower(strings.TrimSpace(*device.Serial))
 		}
-		if !seen[key] {
-			seen[key] = true
+		if previous, exists := seen[key]; exists {
+			// The Tezuka driver moves complex 8-bit samples on the wire. Its
+			// standard Pluto counterpart expands them only after transfer.
+			if kind == "plutosdr" && device.Driver == "SoapySDR:tezuka" {
+				unique[previous] = device
+			}
+		} else {
+			seen[key] = len(unique)
 			unique = append(unique, device)
 		}
 	}
@@ -163,8 +169,8 @@ func hackRFDevice(probe hackRFProbe, index int, tool string, limit float64) SDRD
 	device := SDRDevice{ID: id, Name: fmt.Sprintf("HackRF One %d", index+1), Kind: "HackRF", Serial: serialPointer, Driver: tool, Connected: true, Available: true, SampleRateLimit: &limit, ReceiveChannels: 1, TransmitChannels: 1, FullDuplex: false, HelperArchitecture: ptr(runtime.GOARCH)}
 	// Some third-party HackRF/PortaPack firmware reports an advisory self-test
 	// result even while sustained receive streaming is healthy. Do not turn that
-	// firmware diagnostic into a permanent receiver warning. Keep it internally
-	// so transmit remains blocked until the hardware is explicitly validated.
+	// firmware diagnostic into a permanent receiver warning. Retain the
+	// diagnostic as passive hardware information.
 	device.FirmwareSelfTestWarning = probe.SelfTestFailed
 	return device
 }
@@ -266,7 +272,7 @@ func discoverSoapy() []SDRDevice {
 		receiveChannels, transmitChannels := 0, 0
 		fullDuplex, supportsAGC := false, false
 		minimumRateHz, maximumRateHz, maximumBandwidthHz := 0.0, 0.0, 0.0
-		if strings.Contains(strings.ToLower(driver), "pluto") {
+		if isPlutoSoapyDriver(driver) {
 			// A Pluto connected over USB also exposes a USB-network interface.  A
 			// pinned network URI lets a Pi keep its RF transport on Ethernet while
 			// USB is used only for board power.  This is intentionally opt-in: a
@@ -313,8 +319,11 @@ func discoverSoapy() []SDRDevice {
 		} else if serial != "" {
 			arguments += ",serial=" + serial
 		}
+		if strings.EqualFold(driver, "tezuka") {
+			arguments += ",tezuka_format=CS8"
+		}
 		limit := soapySampleRateLimit(driver)
-		if strings.Contains(strings.ToLower(driver), "pluto") && maximumRateHz > 20e6 {
+		if isPlutoSoapyDriver(driver) && maximumRateHz > 20e6 {
 			// Tezuka and other alternate firmware can advertise rates beyond the
 			// stock 20 MS/s GP-SDR ceiling. Preserve the driver's actual limit;
 			// failed streams remain visible errors rather than silent clamping.
@@ -335,6 +344,11 @@ func preferredPlutoURI() string {
 		return uri
 	}
 	return ""
+}
+
+func isPlutoSoapyDriver(driver string) bool {
+	value := strings.ToLower(driver)
+	return strings.Contains(value, "pluto") || value == "tezuka"
 }
 
 func parseSoapyChannelCounts(output string) (int, int) {
@@ -383,7 +397,7 @@ func parseSoapyFrequencyRange(output string) (float64, float64) {
 }
 
 func soapySampleRateLimit(driver string) *float64 {
-	if strings.Contains(strings.ToLower(driver), "pluto") {
+	if isPlutoSoapyDriver(driver) {
 		limit := 20e6
 		return &limit
 	}
@@ -415,16 +429,16 @@ func DiscoverDecoders() []DecoderDescriptor {
 		missing             string
 	}{
 		{"p25", "P25 trunking", []string{"P25 Phase 1", "P25 Phase 2", "P25 Trunking"}, []string{"sdr-trunk", "sdr-trunk.bat"}, "Install the complete GP-SDR P25 components."},
-		{"dsd-fme", "DSD-FME", []string{"P25", "DMR", "NXDN", "D-STAR", "YSF", "M17"}, []string{"dsd-fme", "dsd"}, "Optional digital voice decoder is not installed."},
+		{"dsd-fme", "DSD-FME", []string{"P25", "DMR", "NXDN", "D-STAR", "YSF", "M17"}, []string{"dsd-fme"}, "Optional digital voice decoder is not installed."},
 		{"rtl-433", "rtl_433", []string{"ISM Sensors", "Weather Sensors", "TPMS"}, []string{"rtl_433"}, "Install rtl_433 to decode supported sensor protocols."},
 		{"dump1090", "dump1090", []string{"ADS-B", "Mode S"}, []string{"dump1090", "dump1090-fa"}, "Install dump1090 to decode ADS-B."},
-		{"multimon-ng", "multimon-ng", []string{"POCSAG", "FLEX", "MDC1200", "DTMF"}, []string{"multimon-ng"}, "Install multimon-ng to enable pager and signaling decoders."},
+		{"multimon-ng", "multimon-ng", multimonDemodulators, []string{"multimon-ng"}, "Install multimon-ng to enable pager and signaling decoders."},
 		{"acarsdec", "acarsdec", []string{"ACARS"}, []string{"acarsdec"}, "Install acarsdec to decode ACARS."},
 		{"ais", "AIS-catcher", []string{"AIS"}, []string{"AIS-catcher", "ais-catcher"}, "Install AIS-catcher to decode marine AIS."},
 		{"direwolf", "Dire Wolf APRS/AX.25", []string{"APRS", "AX.25", "Packet Radio"}, []string{"direwolf"}, "Install Dire Wolf to decode APRS and AX.25 packet radio."},
-		{"dump978", "dump978 UAT", []string{"UAT", "978 MHz ADS-B"}, []string{"dump978", "dump978-fa"}, "Install dump978 to decode 978 MHz UAT aircraft messages."},
+		{"dump978", "dump978 UAT", []string{"UAT", "978 MHz ADS-B"}, []string{"dump978"}, "Install dump978 to decode 978 MHz UAT aircraft messages."},
 		{"noaa-apt", "NOAA APT", []string{"NOAA APT", "Weather Images"}, []string{"noaa-apt-console", "noaa-apt"}, "Install a NOAA APT decoder to produce satellite weather images from WAV audio."},
-		{"sstv", "SSTV", []string{"Robot", "PD120", "PD180", "Slow-Scan TV"}, []string{"open-sstv-decode", "sstv-decode", "qsstv"}, "Install a receive-side SSTV decoder to produce images from WAV audio."},
+		{"sstv", "SSTV", []string{"Robot", "PD120", "PD180", "Slow-Scan TV"}, nil, "Install a receive-side SSTV decoder to produce images from WAV audio."},
 	}
 	for _, def := range definitions {
 		item := DecoderDescriptor{ID: def.id, Name: def.name, Standards: def.standards, State: "optional", Note: def.missing}
@@ -432,29 +446,56 @@ func DiscoverDecoders() []DecoderDescriptor {
 			sdrTrunkPath, sdrTrunkErr := findSDRTrunk()
 			op25Path, op25Err := findOP25()
 			if sdrTrunkErr == nil {
-				item.State, item.Executable, item.Note = "ready", &sdrTrunkPath, "SDRTrunk is ready for native HackRF and RTL-SDR P25 input."
+				item.State, item.Executable, item.Note = "ready", &sdrTrunkPath, "SDRTrunk launcher found for native HackRF and RTL-SDR input."
 			}
 			if op25Err == nil {
 				item.State, item.Executable = "ready", &op25Path
 				if sdrTrunkErr == nil {
-					item.Note = "SDRTrunk and OP25 are ready; PlutoSDR and other Soapy receivers use OP25."
+					item.Note = "SDRTrunk and OP25 launchers found. PlutoSDR and other Soapy receivers use OP25."
 				} else {
-					item.Note = "OP25 is ready for Soapy, HackRF, and RTL-SDR P25 input."
+					item.Note = "OP25 launcher found for Soapy, HackRF, and RTL-SDR input."
 				}
 			}
 			items = append(items, item)
 			continue
 		}
+		if def.id == "sstv" {
+			if path, err := findSSTVDecoder(); err == nil {
+				item.State, item.Executable, item.Note = "ready", &path, "Available through "+filepath.Base(path)+"."
+			} else if err == errHeadlessQSSTV {
+				item.State, item.Executable, item.Note = "unsupported", &path, err.Error()+". Install a supported command-line decoder for headless SSTV."
+			}
+		}
 		for _, command := range def.commands {
 			if path, err := findTool(command); err == nil {
 				item.State = "ready"
 				item.Executable = &path
-				item.Note = "Available through " + filepath.Base(path) + "."
+				item.Note = "Found " + filepath.Base(path) + "."
 				break
+			}
+		}
+		if item.Executable == nil {
+			// Distinguish discovery from the application's file/command contract.
+			switch def.id {
+			case "dsd-fme":
+				if path, err := findTool("dsd"); err == nil {
+					item.State, item.Executable, item.Note = "unsupported", &path, "Legacy dsd found. This adapter requires dsd-fme."
+				}
+			case "dump978":
+				if path, err := findTool("dump978-fa"); err == nil {
+					item.State, item.Executable, item.Note = "unsupported", &path, "dump978-fa found. This adapter requires the legacy dump978 stdin utility."
+				}
 			}
 		}
 		items = append(items, item)
 	}
+	for i := range items {
+		d := &items[i]
+		d.Installed = d.ID == "analog" || d.Executable != nil
+		d.Supported = d.State != "unsupported"
+		setDecoderQualification(d)
+	}
+
 	return items
 }
 
@@ -502,7 +543,7 @@ func kindForDriver(driver string) string {
 		return "LimeSDR"
 	case strings.Contains(value, "blade"):
 		return "bladeRF"
-	case strings.Contains(value, "pluto"):
+	case isPlutoSoapyDriver(value):
 		return "PlutoSDR"
 	case strings.Contains(value, "uhd") || strings.Contains(value, "usrp"):
 		return "USRP"

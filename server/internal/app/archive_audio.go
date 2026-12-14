@@ -1,6 +1,7 @@
 package app
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -33,7 +34,14 @@ func deriveStoredAudio(root string, event TransmissionEvent) (string, SignalInte
 	}
 	spec := CaptureSpec{SampleRateHz: metadata.SampleRateHz, CenterFrequencyHz: metadata.CenterFrequencyHz}
 	analysis := AnalyzeSignalIQ(data, metadata.Format, spec.SampleRateHz, event.FrequencyHz-float64(spec.CenterFrequencyHz), bandwidth)
+	decoder := event.RequestedDecoder
+	if event.isMapperEvent() {
+		decoder = mapperDecoderRequest(event.FrequencyHz, decoder, &analysis)
+	}
 	mode := strings.ToLower(event.Modulation)
+	if decoder != "" {
+		mode = demodulationModeForDecoder(mode, decoder)
+	}
 	if mode != "am" && mode != "nfm" && mode != "wfm" && mode != "fm" {
 		mode = strings.ToLower(analysis.Modulation)
 	}
@@ -52,9 +60,9 @@ func deriveStoredAudio(root string, event TransmissionEvent) (string, SignalInte
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
-	// IDs are not used as paths; a fresh generated identifier prevents traversal
-	// from imported history and avoids collisions across concurrent workers.
-	path := filepath.Join(root, "Recordings", at.Format("2006-01-02"), fmt.Sprintf("%s-%.0f-%s-%s.wav", at.Format("20060102T150405.000Z"), event.FrequencyHz, mode, NewID()))
+	// A digest is path-safe and keeps retries from producing duplicate audio files.
+	identity := fmt.Sprintf("%x", sha256.Sum256([]byte(event.ID)))
+	path := filepath.Join(root, "Recordings", at.Format("2006-01-02"), fmt.Sprintf("%s-%.0f-%s-%s.wav", at.Format("20060102T150405.000Z"), event.FrequencyHz, mode, identity))
 	if err := WriteMonoWAV(path, result.Audio, result.AudioRateHz); err != nil {
 		return "", analysis, err
 	}

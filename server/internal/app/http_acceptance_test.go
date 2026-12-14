@@ -30,6 +30,12 @@ func acceptanceRequest(t *testing.T, server *Server, method, target string, body
 	request := httptest.NewRequest(method, target, bytes.NewReader(data))
 	request.RemoteAddr = "127.0.0.1:54321"
 	request.Header.Set("X-GP-SDR-Token", "acceptance")
+	request.Host = "127.0.0.1:8073"
+	request.Header.Set("X-GP-SDR-Local-Token", "local-acceptance-credential")
+	request.Header.Set("Content-Type", "application/json")
+	if strings.HasPrefix(target, "/api/profiles/import-channels") || strings.HasPrefix(target, "/api/profiles/import-database") {
+		request.Header.Set("Content-Type", "text/csv")
+	}
 	response := httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, request)
 	if response.Code != expected {
@@ -56,13 +62,14 @@ func TestHTTPFeatureSurfaceAcceptance(t *testing.T) {
 	web := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok")}}
 	var filesystem fs.FS = web
 	server := NewServer(runtimeState, filesystem, "127.0.0.1", 8073, "acceptance")
+	server.SetLocalAuthentication("local-acceptance-credential")
 
 	for _, endpoint := range []string{
 		"/api/status", "/api/devices", "/api/decoders", "/api/integrations", "/api/setup",
 		"/api/p25/status", "/api/spectrum?bins=64", "/api/storage", "/api/calibrations", "/api/calibrations/characterization", "/api/remote-receivers",
 		"/api/range-sync", "/api/local-database", "/api/local-ai", "/api/mapper", "/api/mapper/progress", "/api/mapper/jobs", "/api/profiles",
 		"/api/events?limit=10", "/api/signals?limit=10", "/api/mixer", "/api/receiver-plan",
-		"/api/transmit/status", "/api/transmit/fixtures", "/api/spectrum-analyzer", "/api/fpv",
+		"/api/spectrum-analyzer", "/api/fpv",
 	} {
 		acceptanceRequest(t, server, http.MethodGet, endpoint, nil, http.StatusOK)
 	}

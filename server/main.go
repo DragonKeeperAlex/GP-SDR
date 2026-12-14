@@ -83,12 +83,23 @@ func main() {
 	if err := server.SetPasswordAuthentication(strings.TrimSpace(os.Getenv("GPSDR_WEB_PASSWORD_HASH")), os.Getenv("GPSDR_TRUST_PROXY_HEADERS") == "1"); err != nil {
 		log.Fatal(err)
 	}
+	if err := os.MkdirAll(*data, 0755); err != nil {
+		log.Fatal(err)
+	}
+	localToken, err := app.LoadLocalAccess(*data, *port)
+	if err != nil {
+		log.Fatal("Local access setup: ", err)
+	}
+	server.SetLocalAuthentication(localToken)
 	log.Printf("GP-SDR %s", app.Version)
 	log.Printf("Web console: %s", url)
 	go func() {
 		time.Sleep(300 * time.Millisecond)
 		if *openBrowser {
-			_ = openURL(url)
+			bootstrap, err := app.LocalBootstrapURL()
+			if err == nil {
+				_ = openURL(bootstrap)
+			}
 		}
 	}()
 	go func() {
@@ -105,9 +116,11 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	<-stop
-	runtimeState.Stop()
-	app.ShutdownCaptureSessions()
 	_ = server.Close()
+	if err := runtimeState.ShutdownRecordings(); err != nil {
+		log.Printf("Recording shutdown: %v", err)
+	}
+	app.ShutdownCaptureSessions()
 }
 
 func defaultDataDirectory() string {

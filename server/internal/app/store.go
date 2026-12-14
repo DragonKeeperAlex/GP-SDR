@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -95,6 +96,12 @@ func (s *ProfileStore) ReplaceSyncedProfiles(profiles []ScanProfile) error {
 }
 
 func (s *ProfileStore) Save(profile ScanProfile) (ScanProfile, error) {
+	profile.ImportReport = nil
+	var repairErr error
+	profile, repairErr = repairImportedIdentifiers(profile, false)
+	if repairErr != nil {
+		return ScanProfile{}, repairErr
+	}
 	if err := validateProfile(profile); err != nil {
 		return ScanProfile{}, err
 	}
@@ -102,6 +109,11 @@ func (s *ProfileStore) Save(profile ScanProfile) (ScanProfile, error) {
 	defer s.mu.Unlock()
 	if existing, ok := s.profiles[profile.ID]; ok && existing.BuiltIn {
 		return ScanProfile{}, ErrBuiltIn
+	}
+	if !safeInternalID(profile.ID) {
+		if _, legacy := s.profiles[profile.ID]; !legacy {
+			return ScanProfile{}, errors.New("new profile IDs must use letters, digits, dots, underscores or hyphens")
+		}
 	}
 	profile = normalizeProfile(profile)
 	profile.BuiltIn = false
@@ -119,6 +131,16 @@ func (s *ProfileStore) Import(data []byte) (ScanProfile, error) {
 	var profile ScanProfile
 	if err := json.Unmarshal(data, &profile); err != nil {
 		return ScanProfile{}, errors.New("not a valid GP-SDR profile")
+	}
+	if profile.ID != "" {
+		if err := validateProfileID(profile.ID); err != nil {
+			return ScanProfile{}, err
+		}
+	}
+	var repairErr error
+	profile, repairErr = repairImportedIdentifiers(profile, true)
+	if repairErr != nil {
+		return ScanProfile{}, repairErr
 	}
 	if err := validateProfile(profile); err != nil {
 		return ScanProfile{}, err
@@ -184,6 +206,7 @@ func (s *ProfileStore) Delete(id string) error {
 }
 
 func (s *ProfileStore) persist(profile ScanProfile) error {
+	profile.ImportReport = nil
 	if err := validateProfileID(profile.ID); err != nil {
 		return err
 	}
@@ -344,6 +367,13 @@ func NewEventStore(dir string) (*EventStore, error) {
 	store.positions = make(map[string]int, len(store.events))
 	store.signals = make(map[string]SignalSummary)
 	for index, event := range store.events {
+		if event.Analysis != nil && isModelSuggestion(*event.Analysis) {
+			if event.ModelSuggestion == nil {
+				event.ModelSuggestion = event.Analysis
+			}
+			event.Analysis = nil
+			store.events[index] = event
+		}
 		store.positions[event.ID] = index
 		store.aggregate(event)
 	}
@@ -377,6 +407,11 @@ func writeEventFile(path string, events []TransmissionEvent) error {
 }
 
 func (s *EventStore) Append(event TransmissionEvent) error {
+	messages, err := s.persistDecoderArtifacts(event.ID, event.DecoderMessages)
+	if err != nil {
+		return err
+	}
+	event.DecoderMessages = messages
 	data, err := json.Marshal(event)
 	if err != nil {
 		return err
@@ -475,9 +510,14 @@ func (s *EventStore) Search(query string, limit int) []TransmissionEvent {
 func (s *EventStore) Get(id string) (TransmissionEvent, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for index := len(s.events) - 1; index >= 0; index-- {
-		if s.events[index].ID == id {
-			return s.events[index], true
+	if index, ok := s.positions[id]; ok {
+		return s.events[index], true
+	}
+	if s.positions == nil {
+		for index := len(s.events) - 1; index >= 0; index-- {
+			if s.events[index].ID == id {
+				return s.events[index], true
+			}
 		}
 	}
 	return TransmissionEvent{}, false
@@ -488,16 +528,19 @@ func (s *EventStore) UpdateTranscript(id, transcript string) error {
 	defer s.mu.Unlock()
 	found := false
 	updatedIndex := -1
+	var updated TransmissionEvent
 	for _, index := range s.eventIndicesLocked(id) {
-		if s.events[index].ID == id {
-			s.events[index].Transcript = ptr(transcript)
+		event := s.events[index]
+		if event.ID == id {
+			event.Transcript = ptr(transcript)
 			callsigns := ExtractCallsigns(transcript)
-			s.events[index].Callsigns = mergeUniqueStrings(s.events[index].Callsigns, callsigns)
-			if s.events[index].Analysis != nil {
-				copy := *s.events[index].Analysis
-				s.events[index].Analysis = &copy
-				s.events[index].Analysis.Callsigns = mergeUniqueStrings(s.events[index].Analysis.Callsigns, callsigns)
+			event.Callsigns = mergeUniqueStrings(event.Callsigns, callsigns)
+			if event.Analysis != nil {
+				copy := *event.Analysis
+				event.Analysis = &copy
+				event.Analysis.Callsigns = mergeUniqueStrings(event.Analysis.Callsigns, callsigns)
 			}
+			updated = event
 			updatedIndex = index
 			found = true
 			break
@@ -506,59 +549,98 @@ func (s *EventStore) UpdateTranscript(id, transcript string) error {
 	if !found {
 		return ErrNotFound
 	}
-	s.indexEventLocked(s.events[updatedIndex])
-	return s.persistUpdateLocked(updatedIndex)
+	return s.commitEventLocked(updatedIndex, updated)
 }
 
 func (s *EventStore) UpdateAnalysis(id string, analysis SignalIntelligence) error {
+	return s.updateAnalysis(id, analysis, "", "")
+}
+
+func (s *EventStore) updateAnalysis(id string, analysis SignalIntelligence, audioPath, requestedDecoder string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, index := range s.eventIndicesLocked(id) {
-		if s.events[index].ID != id {
+		event := s.events[index]
+		if event.ID != id {
 			continue
 		}
 		// A language model may summarize evidence but cannot overrule a real
 		// decoder. Keep decoder-proven protocol and confidence authoritative.
-		if len(s.events[index].DecoderMessages) > 0 {
-			analysis.Modulation = s.events[index].Modulation
-			analysis.SignalFamily = stringValue(s.events[index].ProtocolName)
-			analysis.Confidence = maxFloat(analysis.Confidence, s.events[index].Confidence)
-		} else if strings.Contains(strings.ToLower(stringValue(s.events[index].ProtocolName)), "candidate") &&
+		if len(event.DecoderMessages) > 0 {
+			analysis.Modulation = event.Modulation
+			analysis.SignalFamily = stringValue(event.ProtocolName)
+			analysis.Confidence = maxFloat(analysis.Confidence, event.Confidence)
+		} else if strings.Contains(strings.ToLower(stringValue(event.ProtocolName)), "candidate") &&
 			analysis.Modulation != "" && analysis.Modulation != "UNKNOWN" {
 			// A decoder selection is a hypothesis, not an identity. Once the
 			// measured waveform disagrees and no decoder frame exists, keep the
 			// event detail aligned with the combined Mapper result instead of
 			// retaining a stale "digital voice candidate" banner.
-			s.events[index].Modulation = analysis.Modulation
-			s.events[index].ProtocolName = nil
-			s.events[index].Label = ptr("Unclassified " + strings.ToLower(analysis.Modulation) + " signal")
+			event.Modulation = analysis.Modulation
+			event.ProtocolName = nil
+			event.Label = ptr("Unclassified " + strings.ToLower(analysis.Modulation) + " signal")
 		}
-		s.events[index].Analysis = &analysis
-		s.events[index].Callsigns = mergeUniqueStrings(s.events[index].Callsigns, analysis.Callsigns)
-		s.indexEventLocked(s.events[index])
-		return s.persistUpdateLocked(index)
+		if audioPath != "" {
+			event.AudioPath = ptr(audioPath)
+			event.RequestedDecoder = requestedDecoder
+		}
+		event.Analysis = &analysis
+		event.Callsigns = mergeUniqueStrings(event.Callsigns, analysis.Callsigns)
+		return s.commitEventLocked(index, event)
 	}
 	return ErrNotFound
+}
+
+func isModelSuggestion(analysis SignalIntelligence) bool {
+	return strings.HasPrefix(analysis.Engine, "GP-SDR home model · ") ||
+		strings.HasPrefix(analysis.Engine, "GP-SDR local model · ")
+}
+
+// Finishing live work and publishing its suggestion use one journal record.
+func (s *EventStore) updateModelSuggestion(id string, suggestion SignalIntelligence, at time.Time, complete bool) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, index := range s.eventIndicesLocked(id) {
+		event := s.events[index]
+		if event.ID != id {
+			continue
+		}
+		if event.ModelSuggestionAt != nil && (event.ModelSuggestionAt.After(at) ||
+			(event.ModelSuggestionAt.Equal(at) && reflect.DeepEqual(event.ModelSuggestion, &suggestion))) {
+			return false, nil
+		}
+		event.ModelSuggestion, event.ModelSuggestionAt = &suggestion, &at
+		if complete {
+			event.AnalysisStatus, event.AnalysisError, event.AnalysisCompletedAt = "complete", "", &at
+		}
+		return true, s.commitEventLocked(index, event)
+	}
+	return false, ErrNotFound
 }
 
 func (s *EventStore) UpdateDecoderMessages(id string, messages []DecoderMessage) error {
 	if len(messages) == 0 {
 		return nil
 	}
+	persisted, err := s.persistDecoderArtifacts(id, messages)
+	if err != nil {
+		return err
+	}
+	messages = persisted
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, index := range s.eventIndicesLocked(id) {
-		if s.events[index].ID != id {
+		event := s.events[index]
+		if event.ID != id {
 			continue
 		}
-		s.events[index].DecoderMessages = append([]DecoderMessage(nil), messages...)
-		s.events[index].ProtocolName = ptr(messages[0].Protocol)
-		s.events[index].Confidence = maxFloat(s.events[index].Confidence, messages[0].Confidence)
+		event.DecoderMessages = append([]DecoderMessage(nil), messages...)
+		event.ProtocolName = ptr(messages[0].Protocol)
+		event.Confidence = maxFloat(event.Confidence, messages[0].Confidence)
 		for _, message := range messages {
-			s.events[index].Callsigns = mergeUniqueStrings(s.events[index].Callsigns, message.Callsigns)
+			event.Callsigns = mergeUniqueStrings(event.Callsigns, message.Callsigns)
 		}
-		s.indexEventLocked(s.events[index])
-		return s.persistUpdateLocked(index)
+		return s.commitEventLocked(index, event)
 	}
 	return ErrNotFound
 }
@@ -567,9 +649,10 @@ func (s *EventStore) UpdateAudioPath(id, path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, index := range s.eventIndicesLocked(id) {
-		if s.events[index].ID == id {
-			s.events[index].AudioPath = ptr(path)
-			return s.persistUpdateLocked(index)
+		event := s.events[index]
+		if event.ID == id {
+			event.AudioPath = ptr(path)
+			return s.commitEventLocked(index, event)
 		}
 	}
 	return ErrNotFound
@@ -579,13 +662,14 @@ func (s *EventStore) UpdateIQPath(id, path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, index := range s.eventIndicesLocked(id) {
-		if s.events[index].ID == id {
+		event := s.events[index]
+		if event.ID == id {
 			if strings.TrimSpace(path) == "" {
-				s.events[index].IQPath = nil
+				event.IQPath = nil
 			} else {
-				s.events[index].IQPath = ptr(path)
+				event.IQPath = ptr(path)
 			}
-			return s.persistUpdateLocked(index)
+			return s.commitEventLocked(index, event)
 		}
 	}
 	return ErrNotFound
@@ -595,18 +679,19 @@ func (s *EventStore) UpdateAnalysisStatus(id, status, message string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, index := range s.eventIndicesLocked(id) {
-		if s.events[index].ID != id {
+		event := s.events[index]
+		if event.ID != id {
 			continue
 		}
-		s.events[index].AnalysisStatus = status
-		s.events[index].AnalysisError = strings.TrimSpace(message)
+		event.AnalysisStatus = status
+		event.AnalysisError = strings.TrimSpace(message)
 		if status == "complete" || status == "error" {
 			now := time.Now().UTC()
-			s.events[index].AnalysisCompletedAt = &now
+			event.AnalysisCompletedAt = &now
 		} else {
-			s.events[index].AnalysisCompletedAt = nil
+			event.AnalysisCompletedAt = nil
 		}
-		return s.persistUpdateLocked(index)
+		return s.commitEventLocked(index, event)
 	}
 	return ErrNotFound
 }
@@ -730,4 +815,86 @@ func (s *EventStore) aggregate(event TransmissionEvent) {
 		summary.CTCSSHz = event.CTCSSHz
 	}
 	s.signals[key] = summary
+}
+
+func safeInternalID(id string) bool {
+	if id == "" || id == "." || id == ".." || len(id) > 200 {
+		return false
+	}
+	for _, ch := range id {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// Imports never acquire an existing profile identity. Nested identifiers are
+// internal, while device IDs and numeric talkgroup IDs belong to other domains.
+func repairImportedIdentifiers(profile ScanProfile, newProfile bool) (ScanProfile, error) {
+	if newProfile || profile.ID == "" {
+		profile.ID = NewID()
+	}
+	// Copy slices so normalization cannot mutate a running profile snapshot.
+	profile.Ranges = append([]ScanRange(nil), profile.Ranges...)
+	profile.Channels = append([]ChannelDefinition(nil), profile.Channels...)
+	profile.DeviceAssignments = append([]DeviceAssignment(nil), profile.DeviceAssignments...)
+	profile.P25Systems = append([]P25SystemConfig(nil), profile.P25Systems...)
+	repair := func(ids []*string) error {
+		seen := map[string]bool{}
+		for _, id := range ids {
+			if *id != "" && seen[*id] {
+				return errors.New("duplicate internal IDs are ambiguous; give each memory, range, assignment or system its own ID")
+			}
+			seen[*id] = true
+			if !safeInternalID(*id) {
+				*id = NewID()
+			}
+		}
+		return nil
+	}
+	var ids []*string
+	for i := range profile.Ranges {
+		ids = append(ids, &profile.Ranges[i].ID)
+	}
+	if err := repair(ids); err != nil {
+		return profile, err
+	}
+	ids = nil
+	for i := range profile.Channels {
+		ids = append(ids, &profile.Channels[i].ID)
+	}
+	if err := repair(ids); err != nil {
+		return profile, err
+	}
+	ids = nil
+	for i := range profile.DeviceAssignments {
+		ids = append(ids, &profile.DeviceAssignments[i].ID)
+	}
+	if err := repair(ids); err != nil {
+		return profile, err
+	}
+	oldSystems := make([]string, len(profile.P25Systems))
+	ids = nil
+	for i := range profile.P25Systems {
+		oldSystems[i] = profile.P25Systems[i].ID
+		ids = append(ids, &profile.P25Systems[i].ID)
+	}
+	if err := repair(ids); err != nil {
+		return profile, err
+	}
+	for i := range profile.DeviceAssignments {
+		assignment := &profile.DeviceAssignments[i]
+		if assignment.Target == nil {
+			continue
+		}
+		for j, old := range oldSystems {
+			if old != "" && *assignment.Target == old {
+				target := profile.P25Systems[j].ID
+				assignment.Target = &target
+				break
+			}
+		}
+	}
+	return profile, nil
 }

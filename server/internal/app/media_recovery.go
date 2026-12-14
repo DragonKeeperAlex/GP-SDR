@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -18,6 +19,8 @@ import (
 )
 
 type MediaRecoveryReport struct {
+	PartialRecovered        int       `json:"partialRecovered"`
+	PartialQuarantined      int       `json:"partialQuarantined"`
 	CheckedAt               time.Time `json:"checkedAt"`
 	Recovered               int       `json:"recovered"`
 	Relinked                int       `json:"relinked"`
@@ -35,6 +38,9 @@ type MediaRecoveryReport struct {
 // payloads or invents decoder evidence, identities, locations, or signal levels.
 func (s *EventStore) ReconcileMedia(root string) (MediaRecoveryReport, error) {
 	report := MediaRecoveryReport{CheckedAt: time.Now().UTC()}
+	if err := recoverTunerParts(root, &report); err != nil {
+		return report, err
+	}
 	files := map[string]string{}
 	ambiguous := map[string]bool{}
 	var iqFiles, wavFiles []string
@@ -50,9 +56,6 @@ func (s *EventStore) ReconcileMedia(root string) (MediaRecoveryReport, error) {
 				return nil
 			}
 			if entry.IsDir() {
-				if entry.Name() == "Archive" {
-					return filepath.SkipDir
-				}
 				return nil
 			}
 			ext := filepath.Ext(path)
@@ -155,10 +158,13 @@ func (s *EventStore) ReconcileMedia(root string) (MediaRecoveryReport, error) {
 			event.AnalysisStatus, event.AnalysisError, event.AnalysisCompletedAt = "pending", "", nil
 			report.Requeued++
 		}
-		if event.AnalysisStatus == "pending" && event.Analysis != nil && event.AnalysisCompletedAt == nil {
-			completedAt := report.CheckedAt
-			event.AnalysisStatus, event.AnalysisError, event.AnalysisCompletedAt = "complete", "", &completedAt
-			report.AnalysisStatesRecovered++
+		// Preliminary DSP/classifier metadata is not a completed deferred
+		// workflow. Only the analysis worker may publish completion. Repair the
+		// unambiguous archive-only rows mislabeled by older startup recovery.
+		if event.AnalysisStatus == "complete" && event.Analysis != nil && event.Analysis.Engine == "deferred" &&
+			(event.AnalysisPolicy == "manual" || event.AnalysisPolicy == "after-job") && event.AudioPath == nil && event.IQPath != nil {
+			event.AnalysisStatus, event.AnalysisError, event.AnalysisCompletedAt = "pending", "", nil
+			report.Requeued++
 		}
 		if requiresReanalysis && (event.AudioPath != nil || event.IQPath != nil) {
 			event.AnalysisStatus, event.AnalysisError, event.AnalysisCompletedAt = "pending", "", nil
@@ -196,6 +202,9 @@ func (s *EventStore) ReconcileMedia(root string) (MediaRecoveryReport, error) {
 			report.Invalid++
 			continue
 		}
+		if meta.LifecycleStatus == "archived-original" && meta.EventID == "" {
+			continue
+		} // Shared interval, not an invented channel event.
 		if index, ok := s.positions[meta.EventID]; ok {
 			event := s.events[index]
 			if event.IQPath == nil || !fileExists(*event.IQPath) {
@@ -247,6 +256,8 @@ func (s *EventStore) ReconcileMedia(root string) (MediaRecoveryReport, error) {
 			continue
 		}
 		event.AudioPath, event.FrequencyHz = ptr(path), freq
+		// Finalized orphan analog recordings remain available for transcription.
+		event.TranscriptionRequested = strings.Contains(filepath.Base(path), "-nfm-") || strings.Contains(filepath.Base(path), "-am-") || strings.Contains(filepath.Base(path), "-wfm-")
 		event.DurationSeconds = float64(size) / float64(byteRate)
 		event.StartedAt = at.Add(-time.Duration(event.DurationSeconds * float64(time.Second)))
 		recoverEvent(event)
@@ -298,7 +309,6 @@ func (s *EventStore) ReconcileRemovedMedia() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	updated := 0
-	updates := make([]TransmissionEvent, 0)
 	for index := range s.events {
 		event := s.events[index]
 		removed := make([]string, 0, 2)
@@ -314,20 +324,81 @@ func (s *EventStore) ReconcileRemovedMedia() (int, error) {
 			continue
 		}
 		event.MediaIssues = mergeUniqueStrings(event.MediaIssues, removed)
-		if event.AudioPath == nil && event.IQPath == nil && (event.AnalysisStatus == "pending" || event.AnalysisStatus == "running") {
+		if event.AudioPath == nil && event.IQPath == nil && (event.AnalysisStatus == "pending" || event.AnalysisStatus == "running" || event.AnalysisStatus == waitingForModel) {
 			event.AnalysisStatus = "unavailable"
 			event.AnalysisError = "source recording was removed by retention cleanup"
 			event.AnalysisCompletedAt = nil
 		}
-		s.events[index] = event
-		updates = append(updates, event)
+		if err := s.commitEventLocked(index, event); err != nil {
+			return updated, err
+		}
 		updated++
 	}
-	return updated, appendDurableJSONBatch(s.updatesPath(), updates)
+	return updated, nil
 }
 func recoveredEvent(root, path string) TransmissionEvent {
 	relative, _ := filepath.Rel(root, path)
 	hash := sha256.Sum256([]byte(relative))
 	return TransmissionEvent{ID: "recovered-" + hex.EncodeToString(hash[:16]), Recovered: true, Modulation: "UNKNOWN",
 		Label: ptr("Recovered recording · original event metadata unavailable"), AnalysisPolicy: "manual", AnalysisStatus: "pending", IQRetentionPolicy: "quarantine"}
+}
+
+// Called only during startup, before any recorder can own a .part file.
+func recoverTunerParts(root string, report *MediaRecoveryReport) error {
+	return filepath.WalkDir(filepath.Join(root, "IQ"), func(path string, entry fs.DirEntry, walkErr error) error {
+		if errors.Is(walkErr, os.ErrNotExist) {
+			return nil
+		}
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(path, ".part") {
+			return nil
+		}
+		final := strings.TrimSuffix(path, ".part")
+		if !strings.Contains(filepath.Base(final), "-tuner-") {
+			report.PartialQuarantined++
+			return nil
+		}
+		data, err := os.ReadFile(iqMetadataPath(final))
+		var meta IQCaptureMetadata
+		if err != nil || json.Unmarshal(data, &meta) != nil || meta.SampleRateHz <= 0 || meta.EventID == "" || meta.CapturedAt.IsZero() || !isFinitePositive(meta.FrequencyHz) {
+			report.PartialQuarantined++
+			return nil
+		}
+		if _, err := os.Lstat(final); !errors.Is(err, os.ErrNotExist) {
+			report.PartialQuarantined++
+			return nil
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		info, err := file.Stat()
+		if err != nil {
+			file.Close()
+			return err
+		}
+		if info.Size() < 2 || info.Size()%2 != 0 {
+			file.Close()
+			report.PartialQuarantined++
+			return nil
+		}
+		hash := sha256.New()
+		_, err = io.Copy(hash, file)
+		file.Close()
+		if err != nil {
+			return err
+		}
+		meta.SampleBytes, meta.OriginalBytes = int(info.Size()), int(info.Size())
+		meta.SHA256, meta.LifecycleStatus = hex.EncodeToString(hash.Sum(nil)), "pending-analysis"
+		if err := writeJSONAtomic(iqMetadataPath(final), meta); err != nil {
+			return fmt.Errorf("checkpoint recovery: %w", err)
+		}
+		if err := os.Rename(path, final); err != nil {
+			return err
+		}
+		report.PartialRecovered++
+		return nil
+	})
 }

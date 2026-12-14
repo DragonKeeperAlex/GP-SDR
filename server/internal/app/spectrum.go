@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+const detectorFFTSize = 4096
+
+var detectorFFT = newDetectorFFT()
+
 type ChannelSpectrumLevel struct {
 	SignalDB float64
 	NoiseDB  float64
@@ -14,7 +18,11 @@ type ChannelSpectrumLevel struct {
 }
 
 func MeasureChannelSpectrum(data []byte, format SampleFormat, sampleRate int, centerFrequency float64, channels []ChannelDefinition) (map[string]ChannelSpectrumLevel, error) {
-	const fftSize = 4096
+	return measureChannelSpectrum(data, format, sampleRate, centerFrequency, channels, detectorFFT.transform)
+}
+
+func measureChannelSpectrum(data []byte, format SampleFormat, sampleRate int, centerFrequency float64, channels []ChannelDefinition, transform func([]complex128)) (map[string]ChannelSpectrumLevel, error) {
+	const fftSize = detectorFFTSize
 	sampleCount := len(data) / 2
 	if sampleRate <= 0 || sampleCount < fftSize {
 		return nil, errors.New("capture is too short for spectrum analysis")
@@ -24,19 +32,15 @@ func MeasureChannelSpectrum(data []byte, format SampleFormat, sampleRate int, ce
 	// are not diluted by long quiet portions of a capture.
 	accumulated := make([]float64, fftSize)
 	buffer := make([]complex128, fftSize)
-	hann := make([]float64, fftSize)
-	for i := range hann {
-		hann[i] = .5 - .5*math.Cos(2*math.Pi*float64(i)/float64(fftSize-1))
-	}
 	for startSample := 0; ; startSample += fftSize / 2 {
 		if startSample+fftSize > sampleCount {
 			startSample = sampleCount - fftSize
 		}
 		for index := 0; index < fftSize; index++ {
 			i, q := iqSample(data[(startSample+index)*2], data[(startSample+index)*2+1], format)
-			buffer[index] = complex(i*hann[index], q*hann[index])
+			buffer[index] = complex(i*detectorFFT.hann[index], q*detectorFFT.hann[index])
 		}
-		fftInPlace(buffer)
+		transform(buffer)
 		for index, value := range buffer {
 			power := (real(value)*real(value) + imag(value)*imag(value)) / (fftSize * fftSize)
 			if power > accumulated[index] {
@@ -167,6 +171,63 @@ func fftInPlace(values []complex128) {
 				values[start+offset] = even + odd
 				values[start+offset+length/2] = even - odd
 				rotation *= step
+			}
+		}
+	}
+}
+
+// Both the Hann window and the FFT's bit swaps and rotation recurrence
+// are invariant across overlapping frames. Preserve the baseline recurrence
+// and butterfly order to keep numerical differences to rounding error.
+type detectorFFTPlan struct {
+	hann      [detectorFFTSize]float64
+	swaps     [][2]int
+	rotations [][]complex128
+}
+
+func newDetectorFFT() detectorFFTPlan {
+	const size = detectorFFTSize
+	var plan detectorFFTPlan
+	for i := range plan.hann {
+		plan.hann[i] = .5 - .5*math.Cos(2*math.Pi*float64(i)/float64(size-1))
+	}
+	for i, j := 1, 0; i < size; i++ {
+		bit := size >> 1
+		for ; j&bit != 0; bit >>= 1 {
+			j ^= bit
+		}
+		j ^= bit
+		if i < j {
+			plan.swaps = append(plan.swaps, [2]int{i, j})
+		}
+	}
+	for length := 2; length <= size; length <<= 1 {
+		angle := -2 * math.Pi / float64(length)
+		step := complex(math.Cos(angle), math.Sin(angle))
+		rotation := complex(1.0, 0)
+		row := make([]complex128, length/2)
+		for i := range row {
+			row[i] = rotation
+			rotation *= step
+		}
+		plan.rotations = append(plan.rotations, row)
+	}
+	return plan
+}
+
+func (plan *detectorFFTPlan) transform(values []complex128) {
+	for _, swap := range plan.swaps {
+		i, j := swap[0], swap[1]
+		values[i], values[j] = values[j], values[i]
+	}
+	for _, rotations := range plan.rotations {
+		half := len(rotations)
+		for start := 0; start < len(values); start += half * 2 {
+			for offset, rotation := range rotations {
+				even := values[start+offset]
+				odd := values[start+offset+half] * rotation
+				values[start+offset] = even + odd
+				values[start+offset+half] = even - odd
 			}
 		}
 	}

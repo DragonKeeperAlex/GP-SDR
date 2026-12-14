@@ -108,6 +108,10 @@ func (p *p25PCMRecorder) accept(frame AudioFrame) {
 		return
 	}
 	if native := frame.Native; native != nil {
+		if (native.Identity.ProfileSystemID != "" && native.Identity.ProfileSystemID != call.Identity.ProfileSystemID) || (call.Identity.NAC != 0 && call.Identity.NAC != native.NAC) {
+			p.finish(index)
+			return
+		}
 		if !native.Valid || !native.CryptoKnown || native.Encrypted || native.Algorithm != 0x80 || native.GroupID != call.Grant.GroupID || (native.SourceID != 0 && call.Grant.SourceID != 0 && native.SourceID != call.Grant.SourceID) || (native.Slot == -1) != (call.TDMASlot == nil) || (call.TDMASlot != nil && *call.TDMASlot != native.Slot) {
 			p.finish(index)
 			return
@@ -116,6 +120,7 @@ func (p *p25PCMRecorder) accept(frame AudioFrame) {
 			p.finish(index)
 		}
 		call.NativeCallID = native.CallID
+		call.Identity.NAC = native.NAC
 		call.Grant.SourceID = native.SourceID
 	}
 	recording := p.recordings[index]

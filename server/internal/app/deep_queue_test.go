@@ -114,6 +114,14 @@ func TestDeepQueueSerializesRemoteWorkWithoutBlockingFirstPass(t *testing.T) {
 
 func TestDeepQueueAppliesCompletedResultsOnlyOnce(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/guard/status" {
+			w.Write([]byte(`{"paused":false}`))
+			return
+		}
+		if r.URL.Path == "/api/tags" {
+			w.Write([]byte(`{"models":[{"name":"fixture"}]}`))
+			return
+		}
 		json.NewEncoder(w).Encode(map[string]string{"response": `{"signalFamily":"UNKNOWN","modulation":"UNKNOWN","summary":"Synthetic evidence only","confidence":0.2,"evidence":[],"callsigns":[]}`})
 	}))
 	defer server.Close()
@@ -132,12 +140,12 @@ func TestDeepQueueAppliesCompletedResultsOnlyOnce(t *testing.T) {
 	q.Enqueue(event)
 	r := &Runtime{Events: events, localAI: analyzer, deepQueue: q}
 	r.ProcessDeepAnalysis(context.Background(), 1)
-	first, err := os.Stat(events.path)
+	first, err := os.Stat(events.updatesPath())
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.ProcessDeepAnalysis(context.Background(), 1)
-	second, err := os.Stat(events.path)
+	second, err := os.Stat(events.updatesPath())
 	if err != nil {
 		t.Fatal(err)
 	}

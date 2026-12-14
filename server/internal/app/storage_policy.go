@@ -100,7 +100,7 @@ func saveStoragePolicy(dataDirectory string, policy StoragePolicy) error {
 	return os.WriteFile(filepath.Join(directory, "storage-policy.json"), encoded, 0o600)
 }
 
-func enforceStoragePolicy(dataDirectory string, policy StoragePolicy, now time.Time) StorageCleanupResult {
+func enforceStoragePolicy(dataDirectory string, policy StoragePolicy, now time.Time, pins ...map[string]bool) StorageCleanupResult {
 	// Results and event history are intentionally stored under Data and are not
 	// cleanup targets. Only derived media under Recordings and IQ, plus the raw
 	// capture timing journal, are eligible. Journal compaction retains newest
@@ -108,16 +108,17 @@ func enforceStoragePolicy(dataDirectory string, policy StoragePolicy, now time.T
 	// Keep TestStorageCleanupNeverDeletesResultsOrEventHistory as a hard guard
 	// if storage layout or retention behavior changes in a future release.
 	result := StorageCleanupResult{CompletedAt: now}
+	defer func() { archiveMu.Lock(); delete(archiveSizes, filepath.Join(dataDirectory, "IQ")); archiveMu.Unlock() }()
 	before := directoryBytes(filepath.Join(dataDirectory, "Recordings")) + directoryBytes(filepath.Join(dataDirectory, "IQ"))
 	if policy.AutoRemoveQuarantine {
-		removed, err := pruneFilesOlderThan(filepath.Join(dataDirectory, "IQ", "Quarantine"), now.Add(-time.Duration(policy.QuarantineRetentionHours)*time.Hour), now)
+		removed, err := pruneFilesOlderThan(filepath.Join(dataDirectory, "IQ", "Quarantine"), now.Add(-time.Duration(policy.QuarantineRetentionHours)*time.Hour), now, pins...)
 		result.FilesRemoved += removed
 		if err != nil {
 			result.LastError = err.Error()
 		}
 	}
 	if policy.MaxCaptureDays > 0 {
-		removed, err := pruneExpiredRecordings(dataDirectory, policy.MaxCaptureDays, now)
+		removed, err := pruneExpiredRecordings(dataDirectory, policy.MaxCaptureDays, now, pins...)
 		result.FilesRemoved += removed
 		if err != nil {
 			result.LastError = err.Error()
@@ -127,7 +128,7 @@ func enforceStoragePolicy(dataDirectory string, policy StoragePolicy, now time.T
 		name string
 		cap  int64
 	}{{"Recordings", policy.RecordingCapBytes}, {"IQ", policy.IQCapBytes}} {
-		removed, err := pruneCaptureRootToCap(filepath.Join(dataDirectory, target.name), target.cap, now)
+		removed, err := pruneCaptureRootToCap(filepath.Join(dataDirectory, target.name), target.cap, now, pins...)
 		result.FilesRemoved += removed
 		if err != nil {
 			if result.LastError != "" {
@@ -205,13 +206,14 @@ func compactCaptureIntervalJournal(dataDirectory string, capBytes int64) (int, i
 	return keptStart, info.Size() - int64(len(compacted)), nil
 }
 
-func enforceQuarantinePolicy(dataDirectory string, policy StoragePolicy, now time.Time) StorageCleanupResult {
+func enforceQuarantinePolicy(dataDirectory string, policy StoragePolicy, now time.Time, pins ...map[string]bool) StorageCleanupResult {
 	result := StorageCleanupResult{CompletedAt: now}
+	defer func() { archiveMu.Lock(); delete(archiveSizes, filepath.Join(dataDirectory, "IQ")); archiveMu.Unlock() }()
 	if !policy.AutoRemoveQuarantine {
 		return result
 	}
 	before := directoryBytes(filepath.Join(dataDirectory, "IQ", "Quarantine"))
-	removed, err := pruneFilesOlderThan(filepath.Join(dataDirectory, "IQ", "Quarantine"), now.Add(-time.Duration(policy.QuarantineRetentionHours)*time.Hour), now)
+	removed, err := pruneFilesOlderThan(filepath.Join(dataDirectory, "IQ", "Quarantine"), now.Add(-time.Duration(policy.QuarantineRetentionHours)*time.Hour), now, pins...)
 	result.FilesRemoved = removed
 	if err != nil {
 		result.LastError = err.Error()
@@ -223,7 +225,7 @@ func enforceQuarantinePolicy(dataDirectory string, policy StoragePolicy, now tim
 	return result
 }
 
-func pruneFilesOlderThan(root string, cutoff, now time.Time) (int, error) {
+func pruneFilesOlderThan(root string, cutoff, now time.Time, pins ...map[string]bool) (int, error) {
 	removed := 0
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if errors.Is(walkErr, os.ErrNotExist) {
@@ -232,7 +234,7 @@ func pruneFilesOlderThan(root string, cutoff, now time.Time) (int, error) {
 		if walkErr != nil {
 			return walkErr
 		}
-		if entry.IsDir() && (entry.Name() == "Archive" || entry.Name() == "Pending") {
+		if entry.IsDir() && (entry.Name() == "Archive" || entry.Name() == "Pending" || entry.Name() == "Retained") {
 			return filepath.SkipDir
 		}
 		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || strings.HasSuffix(entry.Name(), ".part") {
@@ -241,6 +243,9 @@ func pruneFilesOlderThan(root string, cutoff, now time.Time) (int, error) {
 		info, err := entry.Info()
 		if err != nil || !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) || info.ModTime().After(now.Add(-10*time.Minute)) {
 			return err
+		}
+		if mediaPinned(path, pins) {
+			return nil
 		}
 		if err := os.Remove(path); err != nil {
 			return err
@@ -258,7 +263,7 @@ type captureFile struct {
 	priority int
 }
 
-func pruneCaptureRootToCap(root string, capBytes int64, now time.Time) (int, error) {
+func pruneCaptureRootToCap(root string, capBytes int64, now time.Time, pins ...map[string]bool) (int, error) {
 	if capBytes <= 0 {
 		return 0, nil
 	}
@@ -287,6 +292,9 @@ func pruneCaptureRootToCap(root string, capBytes int64, now time.Time) (int, err
 			priority = 2
 		} else if strings.Contains(normalized, "/Pending/") {
 			priority = 3
+		}
+		if mediaPinned(path, pins) || (filepath.Base(root) == "IQ" && !strings.Contains(normalized, "/Quarantine/")) {
+			return nil
 		}
 		files = append(files, captureFile{path: path, size: info.Size(), modified: info.ModTime(), priority: priority})
 		return nil
@@ -322,5 +330,35 @@ func pruneCaptureRootToCap(root string, capBytes int64, now time.Time) (int, err
 		total -= file.size
 		removed++
 	}
+	if total > capBytes {
+		return removed, errors.New("storage cap reached; protected media preserved, new IQ capture will be refused until space is available")
+	}
 	return removed, nil
+}
+
+func mediaPinned(path string, pins []map[string]bool) bool {
+	for _, set := range pins {
+		if set[path] || set[strings.TrimSuffix(path, filepath.Ext(path))+".cu8"] || set[strings.TrimSuffix(path, filepath.Ext(path))+".cs8"] {
+			return true
+		}
+	}
+	return false
+}
+
+// Failed work remains pinned until successful processing or explicit removal.
+func (s *EventStore) protectedMedia() map[string]bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	pins := make(map[string]bool)
+	for _, event := range s.events {
+		if (event.TranscriptionRequested && event.TranscriptionState != "complete" && event.TranscriptionState != "no_speech") || p25TranscriptionEligible(event) || event.AnalysisStatus == "pending" || event.AnalysisStatus == "running" || event.AnalysisStatus == waitingForModel || event.AnalysisStatus == "error" {
+			if event.IQPath != nil {
+				pins[*event.IQPath] = true
+			}
+			if event.AudioPath != nil {
+				pins[*event.AudioPath] = true
+			}
+		}
+	}
+	return pins
 }

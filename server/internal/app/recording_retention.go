@@ -7,11 +7,14 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
 type IQCaptureMetadata struct {
+	CaptureTiming     string       `json:"captureTiming,omitempty"`
 	CaptureID         string       `json:"captureID,omitempty"`
 	SHA256            string       `json:"sha256,omitempty"`
 	FrequencyHz       float64      `json:"frequencyHz"`
@@ -34,6 +37,15 @@ func writeIQEvidence(dataDirectory string, frequencyHz float64, spec CaptureSpec
 	defer archiveMu.Unlock()
 	if len(data) == 0 {
 		return "", errors.New("IQ evidence is empty")
+	}
+	capBytes := loadStoragePolicy(dataDirectory).IQCapBytes
+	root := filepath.Join(dataDirectory, "IQ")
+	used, exists := archiveSizes[root]
+	if !exists {
+		used = directoryBytes(root)
+	}
+	if capBytes > 0 && used+int64(len(data))+4096 > capBytes {
+		return "", errors.New("IQ storage limit reached; queued and retained recordings preserved")
 	}
 	now := time.Now().UTC()
 	directory := filepath.Join(dataDirectory, "IQ", "Pending", now.Format("2006-01-02"))
@@ -60,9 +72,7 @@ func writeIQEvidence(dataDirectory string, frequencyHz float64, spec CaptureSpec
 		_ = os.Remove(path)
 		return "", err
 	}
-	if _, ok := archiveSizes[filepath.Join(dataDirectory, "IQ")]; ok {
-		archiveSizes[filepath.Join(dataDirectory, "IQ")] += int64(len(data)) + 4096
-	}
+	archiveSizes[root] = used + int64(len(data)) + 4096
 	return path, nil
 }
 
@@ -114,33 +124,61 @@ func compactIQEvidence(data []byte, format SampleFormat, spec CaptureSpec, frequ
 		coefficients[k] = complex(math.Cos(phase), math.Sin(phase)) * complex(weight/sum, 0)
 	}
 	stepPhase := -2 * math.Pi * offset * float64(decimation) / float64(spec.SampleRateHz)
-	rotation, step := complex(1.0, 0), complex(math.Cos(stepPhase), math.Sin(stepPhase))
-	for n := 0; n < outputSamples; n++ {
+	step := complex(math.Cos(stepPhase), math.Sin(stepPhase))
+	workers := min(4, runtime.GOMAXPROCS(0), max(1, inputSamples/1_000_000))
+	var work sync.WaitGroup
+	rotation, start := complex(1.0, 0), 0
+	for worker := 1; worker < workers; worker++ {
+		end := outputSamples * worker / workers
+		first, initialRotation := start, rotation
+		work.Add(1)
+		go func() {
+			defer work.Done()
+			filterIQEvidenceRange(data, output, format, coefficients, decimation, first, end, initialRotation, step)
+		}()
+		// Carry the serial oscillator to the next boundary. Each worker
+		// reads the same input, including the filter overlap at its edges.
+		for n := start; n < end; n++ {
+			rotation = advanceIQEvidenceRotation(rotation, step, n)
+		}
+		start = end
+	}
+	filterIQEvidenceRange(data, output, format, coefficients, decimation, start, outputSamples, rotation, step)
+	work.Wait()
+	compacted := spec
+	compacted.CenterFrequencyHz = int64(math.Round(frequencyHz))
+	compacted.SampleRateHz = actualRate
+	return output, compacted, ComplexUnsigned8
+}
+
+func filterIQEvidenceRange(data, output []byte, format SampleFormat, coefficients []complex128, decimation, start, end int, rotation, step complex128) {
+	half := len(coefficients) / 2
+	for n := start; n < end; n++ {
 		center := n * decimation
 		value := complex(0.0, 0)
-		for k, coefficient := range coefficients {
-			index := center + k - half
-			if index < 0 || index >= inputSamples {
-				continue
-			}
-			i, q := decoderIQPair(data, index, format)
+		first := max(half-center, 0)
+		last := min(len(coefficients), len(data)/2+half-center)
+		input := data[2*(center+first-half) : 2*(center+last-half)]
+		for k, coefficient := range coefficients[first:last] {
+			i, q := decoderIQPair(input, k, format)
 			value += complex(i, q) * coefficient
 		}
 		value *= rotation
 		output[2*n] = byte(clampInt(int(math.Round(real(value)+127.5)), 0, 255))
 		output[2*n+1] = byte(clampInt(int(math.Round(imag(value)+127.5)), 0, 255))
-		rotation *= step
-		if n&4095 == 0 {
-			norm := math.Hypot(real(rotation), imag(rotation))
-			if norm > 0 {
-				rotation /= complex(norm, 0)
-			}
+		rotation = advanceIQEvidenceRotation(rotation, step, n)
+	}
+}
+
+func advanceIQEvidenceRotation(rotation, step complex128, outputIndex int) complex128 {
+	rotation *= step
+	if outputIndex&4095 == 0 {
+		norm := math.Hypot(real(rotation), imag(rotation))
+		if norm > 0 {
+			rotation /= complex(norm, 0)
 		}
 	}
-	compacted := spec
-	compacted.CenterFrequencyHz = int64(math.Round(frequencyHz))
-	compacted.SampleRateHz = actualRate
-	return output, compacted, ComplexUnsigned8
+	return rotation
 }
 
 func iqMetadataPath(iqPath string) string {
@@ -170,7 +208,10 @@ func setIQCaptureOrigin(iqPath string, originalRateHz, originalBytes int) error 
 // decoding, and optional transcription have finished. Useful evidence moves to
 // Retained; low-value captures move to a recoverable Quarantine where storage
 // policy can remove them later.
-func finalizeIQEvidence(iqPath string, event TransmissionEvent) (string, IQCaptureMetadata, error) {
+func finalizeIQEvidence(iqPath string, event TransmissionEvent, commitPath ...func(string) error) (string, IQCaptureMetadata, error) {
+	archiveMu.Lock()
+	defer archiveMu.Unlock()
+	defer delete(archiveSizes, filepath.Dir(filepath.Dir(filepath.Dir(iqPath))))
 	metadataPath := iqMetadataPath(iqPath)
 	encoded, err := os.ReadFile(metadataPath)
 	if err != nil {
@@ -205,6 +246,11 @@ func finalizeIQEvidence(iqPath string, event TransmissionEvent) (string, IQCaptu
 	}
 	valuable := len(reasons) > 0
 	if !valuable && strings.EqualFold(event.IQRetentionPolicy, "delete") {
+		for _, commit := range commitPath {
+			if err := commit(""); err != nil {
+				return iqPath, metadata, err
+			}
+		}
 		if err := os.Remove(iqPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return iqPath, metadata, err
 		}
@@ -233,7 +279,12 @@ func finalizeIQEvidence(iqPath string, event TransmissionEvent) (string, IQCaptu
 	if err != nil {
 		return iqPath, metadata, err
 	}
-	if err := os.WriteFile(metadataPath, updated, 0o644); err != nil {
+	for _, commit := range commitPath {
+		if err := commit(destinationIQ); err != nil {
+			return iqPath, metadata, err
+		}
+	}
+	if err := writeBytesAtomic(metadataPath, updated); err != nil {
 		return iqPath, metadata, err
 	}
 	if err := os.Rename(iqPath, destinationIQ); err != nil {
@@ -246,39 +297,38 @@ func finalizeIQEvidence(iqPath string, event TransmissionEvent) (string, IQCaptu
 	return destinationIQ, metadata, nil
 }
 
-// pruneExpiredRecordings only considers strict YYYY-MM-DD children below the
-// two GP-SDR-owned capture roots. It never traverses arbitrary user paths.
-func pruneExpiredRecordings(dataDirectory string, maxDays int, now time.Time) (int, error) {
+// Age retention is global and only removes eligible individual media files.
+// Pending, retained and original IQ are never automatic deletion candidates.
+func pruneExpiredRecordings(dataDirectory string, maxDays int, now time.Time, pins ...map[string]bool) (int, error) {
 	if maxDays <= 0 {
 		return 0, nil
 	}
 	cutoff := now.AddDate(0, 0, -maxDays)
 	removed := 0
-	var joined error
-	for _, rootName := range []string{"Recordings", "IQ", filepath.Join("IQ", "Retained"), filepath.Join("IQ", "Quarantine")} {
-		root := filepath.Join(dataDirectory, rootName)
+	for _, root := range []string{filepath.Join(dataDirectory, "Recordings"), filepath.Join(dataDirectory, "IQ", "Quarantine")} {
 		entries, err := os.ReadDir(root)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			joined = errors.Join(joined, err)
-			continue
+			return removed, err
 		}
+		n := 0
 		for _, entry := range entries {
-			if !entry.IsDir() {
+			date, dateErr := time.Parse("2006-01-02", entry.Name())
+			if !entry.IsDir() || dateErr != nil || !date.Before(cutoff.Truncate(24*time.Hour)) {
 				continue
 			}
-			date, err := time.ParseInLocation("2006-01-02", entry.Name(), now.Location())
-			if err != nil || !date.Before(time.Date(cutoff.Year(), cutoff.Month(), cutoff.Day(), 0, 0, 0, 0, cutoff.Location())) {
-				continue
+			count, pruneErr := pruneFilesOlderThan(filepath.Join(root, entry.Name()), cutoff, now, pins...)
+			n += count
+			if pruneErr != nil {
+				return removed + n, pruneErr
 			}
-			if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
-				joined = errors.Join(joined, err)
-			} else {
-				removed++
-			}
+		}
+		removed += n
+		if err != nil {
+			return removed, err
 		}
 	}
-	return removed, joined
+	return removed, nil
 }

@@ -98,6 +98,8 @@ func TestPruneExpiredRecordingsIsBoundedToDatedCaptureFolders(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	old := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	os.Chtimes(filepath.Join(directory, "Recordings/2026-01-01/old.wav"), old, old)
 	removed, err := pruneExpiredRecordings(directory, 30, time.Date(2026, 8, 20, 12, 0, 0, 0, time.Local))
 	if err != nil || removed != 1 {
 		t.Fatalf("unexpected prune result: removed=%d err=%v", removed, err)

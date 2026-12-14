@@ -10,6 +10,8 @@ import (
 var Version = "1.5.0-rc34"
 
 type SDRDevice struct {
+	ExclusionReason           string             `json:"exclusionReason,omitempty"`
+	Owner                     string             `json:"owner,omitempty"`
 	Transports                []PlutoTransport   `json:"transports,omitempty"`
 	ID                        string             `json:"id"`
 	Name                      string             `json:"name"`
@@ -91,14 +93,15 @@ type ScanRange struct {
 }
 
 type ChannelDefinition struct {
-	ID          string  `json:"id"`
-	Name        string  `json:"name"`
-	FrequencyHz float64 `json:"frequencyHz"`
-	BandwidthHz float64 `json:"bandwidthHz"`
-	Mode        string  `json:"mode"`
-	Decoder     *string `json:"decoder"`
-	Enabled     bool    `json:"enabled"`
-	Priority    int     `json:"priority"`
+	ReceiveFields map[string]string `json:"receiveFields,omitempty"`
+	ID            string            `json:"id"`
+	Name          string            `json:"name"`
+	FrequencyHz   float64           `json:"frequencyHz"`
+	BandwidthHz   float64           `json:"bandwidthHz"`
+	Mode          string            `json:"mode"`
+	Decoder       *string           `json:"decoder"`
+	Enabled       bool              `json:"enabled"`
+	Priority      int               `json:"priority"`
 }
 
 type DeviceAssignment struct {
@@ -129,11 +132,12 @@ type P25SystemConfig struct {
 }
 
 type SurveySettings struct {
-	NoiseMarginDB      float64 `json:"noiseMarginDB"`
-	RevisitSeconds     int     `json:"revisitSeconds"`
-	RecordAudio        bool    `json:"recordAudio"`
-	RecordIQForUnknown bool    `json:"recordIQForUnknown"`
-	TranscribeVoice    bool    `json:"transcribeVoice"`
+	BandWindow         *BandCaptureWindow `json:"-"`
+	NoiseMarginDB      float64            `json:"noiseMarginDB"`
+	RevisitSeconds     int                `json:"revisitSeconds"`
+	RecordAudio        bool               `json:"recordAudio"`
+	RecordIQForUnknown bool               `json:"recordIQForUnknown"`
+	TranscribeVoice    bool               `json:"transcribeVoice"`
 	// P25ArchiveCalls enables local WAV capture for unencrypted P25 calls.
 	// It stays separate from general survey recording so P25 storage is opt-in.
 	P25ArchiveCalls  bool                           `json:"p25ArchiveCalls,omitempty"`
@@ -170,6 +174,7 @@ type BandReceiverSettings struct {
 }
 
 type ScanProfile struct {
+	ImportReport      *ChannelImportReport  `json:"importReport,omitempty"`
 	SchemaVersion     int                   `json:"schemaVersion"`
 	ID                string                `json:"id"`
 	Name              string                `json:"name"`
@@ -197,46 +202,57 @@ type ProfileReferenceArea struct {
 }
 
 type TransmissionEvent struct {
-	P25StreamIndex      *int                 `json:"p25StreamIndex,omitempty"`
-	P25TDMASlot         *int                 `json:"p25TDMASlot,omitempty"`
-	P25NativeCallID     string               `json:"p25NativeCallID,omitempty"`
-	P25AudioIncomplete  bool                 `json:"p25AudioIncomplete,omitempty"`
-	CaptureID           string               `json:"captureID,omitempty"`
-	CapturePolicy       string               `json:"capturePolicy,omitempty"`
-	MediaIssues         []string             `json:"mediaIssues,omitempty"`
-	Recovered           bool                 `json:"recovered,omitempty"`
-	ID                  string               `json:"id"`
-	StartedAt           time.Time            `json:"startedAt"`
-	DurationSeconds     float64              `json:"durationSeconds"`
-	FrequencyHz         float64              `json:"frequencyHz"`
-	BandwidthHz         float64              `json:"bandwidthHz"`
-	SignalDBFS          float64              `json:"signalDBFS"`
-	NoiseDBFS           float64              `json:"noiseDBFS"`
-	Modulation          string               `json:"modulation"`
-	ProtocolName        *string              `json:"protocolName"`
-	Label               *string              `json:"label"`
-	DeviceID            string               `json:"deviceID"`
-	SystemName          *string              `json:"systemName,omitempty"`
-	TalkgroupID         *uint32              `json:"talkgroupID,omitempty"`
-	SourceRadioID       *uint32              `json:"sourceRadioID,omitempty"`
-	Encrypted           bool                 `json:"encrypted,omitempty"`
-	Transcript          *string              `json:"transcript"`
-	Callsigns           []string             `json:"callsigns,omitempty"`
-	Analysis            *SignalIntelligence  `json:"analysis,omitempty"`
-	DecoderMessages     []DecoderMessage     `json:"decoderMessages,omitempty"`
-	CTCSSHz             *float64             `json:"ctcssHz,omitempty"`
-	Confidence          float64              `json:"confidence"`
-	AudioPath           *string              `json:"audioPath"`
-	IQPath              *string              `json:"iqPath"`
-	Simulated           bool                 `json:"simulated"`
-	Location            *ObservationLocation `json:"location,omitempty"`
-	MapperJobID         string               `json:"mapperJobID,omitempty"`
-	RequestedDecoder    string               `json:"requestedDecoder,omitempty"`
-	AnalysisPolicy      string               `json:"analysisPolicy,omitempty"`
-	IQRetentionPolicy   string               `json:"iqRetentionPolicy,omitempty"`
-	AnalysisStatus      string               `json:"analysisStatus,omitempty"`
-	AnalysisError       string               `json:"analysisError,omitempty"`
-	AnalysisCompletedAt *time.Time           `json:"analysisCompletedAt,omitempty"`
+	CaptureTiming          string               `json:"captureTiming,omitempty"`
+	MapperRecordKey        string               `json:"mapperRecordKey,omitempty"`
+	P25Identity            *P25CallIdentity     `json:"p25Identity,omitempty"`
+	P25StreamIndex         *int                 `json:"p25StreamIndex,omitempty"`
+	P25TDMASlot            *int                 `json:"p25TDMASlot,omitempty"`
+	P25NativeCallID        string               `json:"p25NativeCallID,omitempty"`
+	P25AudioIncomplete     bool                 `json:"p25AudioIncomplete,omitempty"`
+	CaptureID              string               `json:"captureID,omitempty"`
+	CapturePolicy          string               `json:"capturePolicy,omitempty"`
+	MediaIssues            []string             `json:"mediaIssues,omitempty"`
+	Recovered              bool                 `json:"recovered,omitempty"`
+	ID                     string               `json:"id"`
+	StartedAt              time.Time            `json:"startedAt"`
+	DurationSeconds        float64              `json:"durationSeconds"`
+	FrequencyHz            float64              `json:"frequencyHz"`
+	BandwidthHz            float64              `json:"bandwidthHz"`
+	SignalDBFS             float64              `json:"signalDBFS"`
+	NoiseDBFS              float64              `json:"noiseDBFS"`
+	Modulation             string               `json:"modulation"`
+	ProtocolName           *string              `json:"protocolName"`
+	Label                  *string              `json:"label"`
+	DeviceID               string               `json:"deviceID"`
+	SystemName             *string              `json:"systemName,omitempty"`
+	TalkgroupID            *uint32              `json:"talkgroupID,omitempty"`
+	SourceRadioID          *uint32              `json:"sourceRadioID,omitempty"`
+	Encrypted              bool                 `json:"encrypted,omitempty"`
+	TranscriptionState     string               `json:"transcriptionState,omitempty"`
+	TranscriptionRequested bool                 `json:"transcriptionRequested,omitempty"`
+	Transcript             *string              `json:"transcript"`
+	Callsigns              []string             `json:"callsigns,omitempty"`
+	Analysis               *SignalIntelligence  `json:"analysis,omitempty"`
+	ModelSuggestion        *SignalIntelligence  `json:"modelSuggestion,omitempty"`
+	ModelSuggestionAt      *time.Time           `json:"modelSuggestionAt,omitempty"`
+	DecoderMessages        []DecoderMessage     `json:"decoderMessages,omitempty"`
+	CTCSSHz                *float64             `json:"ctcssHz,omitempty"`
+	Confidence             float64              `json:"confidence"`
+	AudioPath              *string              `json:"audioPath"`
+	IQPath                 *string              `json:"iqPath"`
+	Simulated              bool                 `json:"simulated"`
+	Location               *ObservationLocation `json:"location,omitempty"`
+	MapperJobID            string               `json:"mapperJobID,omitempty"`
+	RequestedDecoder       string               `json:"requestedDecoder,omitempty"`
+	AnalysisPolicy         string               `json:"analysisPolicy,omitempty"`
+	IQRetentionPolicy      string               `json:"iqRetentionPolicy,omitempty"`
+	AnalysisStatus         string               `json:"analysisStatus,omitempty"`
+	AnalysisError          string               `json:"analysisError,omitempty"`
+	AnalysisCompletedAt    *time.Time           `json:"analysisCompletedAt,omitempty"`
+}
+
+func (event TransmissionEvent) isMapperEvent() bool {
+	return event.MapperJobID != "" || event.MapperRecordKey != ""
 }
 
 // SignalIntelligence records locally-derived evidence. It deliberately keeps
@@ -278,31 +294,47 @@ type SignalSummary struct {
 	CTCSSHz       *float64             `json:"ctcssHz,omitempty"`
 }
 
+type DecoderFixture struct {
+	Mode   string `json:"mode"`
+	Level  string `json:"level"`
+	Detail string `json:"detail"`
+}
+
 type DecoderDescriptor struct {
-	ID         string   `json:"id"`
-	Name       string   `json:"name"`
-	Standards  []string `json:"standards"`
-	State      string   `json:"state"`
-	Executable *string  `json:"executable"`
-	Note       string   `json:"note"`
+	AdapterStatus   string           `json:"adapterStatus,omitempty"`
+	InputContract   string           `json:"inputContract,omitempty"`
+	ModeFixtures    []DecoderFixture `json:"modeFixtures,omitempty"`
+	AudioAcceptance string           `json:"audioAcceptance,omitempty"`
+	Limitations     string           `json:"limitations,omitempty"`
+	Installed       bool             `json:"installed"`
+	Supported       bool             `json:"supported"`
+	FixtureEvidence string           `json:"fixtureEvidence"`
+	RFAcceptance    string           `json:"rfAcceptance"`
+	ID              string           `json:"id"`
+	Name            string           `json:"name"`
+	Standards       []string         `json:"standards"`
+	State           string           `json:"state"`
+	Executable      *string          `json:"executable"`
+	Note            string           `json:"note"`
 }
 
 type MixerChannel struct {
-	ID          string            `json:"id"`
-	Kind        string            `json:"kind"`
-	Channel     ChannelDefinition `json:"channel"`
-	SystemName  *string           `json:"systemName,omitempty"`
-	TalkgroupID *uint32           `json:"talkgroupID,omitempty"`
-	Encrypted   bool              `json:"encrypted,omitempty"`
-	Discovered  bool              `json:"discovered,omitempty"`
-	EventCount  int               `json:"eventCount,omitempty"`
-	LastHeardAt *time.Time        `json:"lastHeardAt,omitempty"`
-	Muted       bool              `json:"muted"`
-	Solo        bool              `json:"solo"`
-	Volume      float64           `json:"volume"`
-	Pan         float64           `json:"pan"`
-	Active      bool              `json:"active"`
-	Level       float64           `json:"level"`
+	P25SystemKey string            `json:"p25SystemKey,omitempty"`
+	ID           string            `json:"id"`
+	Kind         string            `json:"kind"`
+	Channel      ChannelDefinition `json:"channel"`
+	SystemName   *string           `json:"systemName,omitempty"`
+	TalkgroupID  *uint32           `json:"talkgroupID,omitempty"`
+	Encrypted    bool              `json:"encrypted,omitempty"`
+	Discovered   bool              `json:"discovered,omitempty"`
+	EventCount   int               `json:"eventCount,omitempty"`
+	LastHeardAt  *time.Time        `json:"lastHeardAt,omitempty"`
+	Muted        bool              `json:"muted"`
+	Solo         bool              `json:"solo"`
+	Volume       float64           `json:"volume"`
+	Pan          float64           `json:"pan"`
+	Active       bool              `json:"active"`
+	Level        float64           `json:"level"`
 }
 
 type ReceiverPlanItem struct {
@@ -316,6 +348,7 @@ type ReceiverPlanItem struct {
 }
 
 type RuntimeStatus struct {
+	BandWindow           *BandCaptureWindow  `json:"bandWindow,omitempty"`
 	Running              bool                `json:"running"`
 	Mode                 string              `json:"mode"`
 	StartedAt            *time.Time          `json:"startedAt"`
@@ -337,6 +370,7 @@ type RuntimeStatus struct {
 }
 
 type StorageStatus struct {
+	ImageBytes        int64                `json:"imageBytes"`
 	JournalBytes      int64                `json:"journalBytes"`
 	RecordingBytes    int64                `json:"recordingBytes"`
 	IQBytes           int64                `json:"iqBytes"`
@@ -359,6 +393,9 @@ type HealthNotice struct {
 }
 
 type ReceiverTelemetry struct {
+	AutoGain          bool    `json:"autoGain"`
+	RecordAudio       bool    `json:"recordAudio"`
+	RecordIQ          bool    `json:"recordIQ"`
 	DeviceID          string  `json:"deviceID"`
 	HardwareCenterHz  float64 `json:"hardwareCenterHz"`
 	ListenFrequencyHz float64 `json:"listenFrequencyHz"`
@@ -381,29 +418,32 @@ type ReceiverTelemetry struct {
 }
 
 type TunerRequest struct {
-	DeviceID         string  `json:"deviceID"`
-	FrequencyHz      float64 `json:"frequencyHz"`
-	Mode             string  `json:"mode"`
-	Decoder          string  `json:"decoder,omitempty"`
-	BandwidthHz      float64 `json:"bandwidthHz"`
-	SampleRateHz     int     `json:"sampleRateHz"`
-	GainDB           float64 `json:"gainDB"`
-	LNAGainDB        int     `json:"lnaGainDB"`
-	VGAGainDB        int     `json:"vgaGainDB"`
-	PPMCorrection    int     `json:"ppmCorrection"`
-	AmpEnabled       bool    `json:"ampEnabled"`
-	AntennaPower     bool    `json:"antennaPower"`
-	IQDCRemoval      bool    `json:"iqDCRemoval"`
-	IQGain           float64 `json:"iqGain"`
-	IQPhase          float64 `json:"iqPhase"`
-	IQSwap           bool    `json:"iqSwap"`
-	AutoGain         bool    `json:"autoGain"`
-	SquelchDB        float64 `json:"squelchDB"`
-	MonitorOpen      bool    `json:"monitorOpen"`
-	NoiseReduction   string  `json:"noiseReduction"`
-	UseCalibration   bool    `json:"useCalibration"`
-	LockCenter       bool    `json:"lockCenter"`
-	HardwareCenterHz float64 `json:"hardwareCenterHz,omitempty"`
+	MapperTakeoverRevision string  `json:"mapperTakeoverRevision,omitempty"`
+	RecordAudio            bool    `json:"recordAudio"`
+	RecordIQ               bool    `json:"recordIQ"`
+	DeviceID               string  `json:"deviceID"`
+	FrequencyHz            float64 `json:"frequencyHz"`
+	Mode                   string  `json:"mode"`
+	Decoder                string  `json:"decoder,omitempty"`
+	BandwidthHz            float64 `json:"bandwidthHz"`
+	SampleRateHz           int     `json:"sampleRateHz"`
+	GainDB                 float64 `json:"gainDB"`
+	LNAGainDB              int     `json:"lnaGainDB"`
+	VGAGainDB              int     `json:"vgaGainDB"`
+	PPMCorrection          int     `json:"ppmCorrection"`
+	AmpEnabled             bool    `json:"ampEnabled"`
+	AntennaPower           bool    `json:"antennaPower"`
+	IQDCRemoval            bool    `json:"iqDCRemoval"`
+	IQGain                 float64 `json:"iqGain"`
+	IQPhase                float64 `json:"iqPhase"`
+	IQSwap                 bool    `json:"iqSwap"`
+	AutoGain               bool    `json:"autoGain"`
+	SquelchDB              float64 `json:"squelchDB"`
+	MonitorOpen            bool    `json:"monitorOpen"`
+	NoiseReduction         string  `json:"noiseReduction"`
+	UseCalibration         bool    `json:"useCalibration"`
+	LockCenter             bool    `json:"lockCenter"`
+	HardwareCenterHz       float64 `json:"hardwareCenterHz,omitempty"`
 }
 
 type SpectrumSnapshot struct {

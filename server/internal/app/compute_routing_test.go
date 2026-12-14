@@ -110,6 +110,7 @@ func TestComputeSelectionOverLANPreservesEndpoints(t *testing.T) {
 	request := httptest.NewRequest("PUT", "/api/local-ai/compute", bytes.NewBufferString(`{"mode":"local","remoteEndpoint":"http://1.2.3.4:1234"}`))
 	request.RemoteAddr = "192.168.1.50:1234"
 	request.Header.Set("X-GP-SDR-Token", "fixture-auth")
+	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, request)
 	if response.Code != 400 {
@@ -118,6 +119,7 @@ func TestComputeSelectionOverLANPreservesEndpoints(t *testing.T) {
 	request = httptest.NewRequest("PUT", "/api/local-ai/compute", strings.NewReader(`{"mode":"local"}`))
 	request.RemoteAddr = "192.168.1.50:1234"
 	request.Header.Set("X-GP-SDR-Token", "fixture-auth")
+	request.Header.Set("Content-Type", "application/json")
 	response = httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, request)
 	if response.Code != 200 {

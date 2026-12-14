@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 type P25TranscriptionJob struct {
@@ -21,6 +22,8 @@ type P25TranscriptionJob struct {
 // Queue metadata is durable; audio stays at its original journal path. One
 // worker shares the global transcription semaphore and survives monitoring Stop.
 type P25TranscriptionQueue struct {
+	eligible         func(TransmissionEvent) bool
+	autoDiscover     bool
 	onComplete       func(string)
 	mu               sync.Mutex
 	path             string
@@ -33,7 +36,10 @@ type P25TranscriptionQueue struct {
 }
 
 func newP25TranscriptionQueue(root string, events *EventStore, transcribe func(context.Context, string) (string, error)) *P25TranscriptionQueue {
-	q := &P25TranscriptionQueue{path: filepath.Join(root, "Data", "p25-transcription-queue.json"), wake: make(chan struct{}, 1), events: events, transcribe: transcribe}
+	return newTranscriptionQueue(root, "p25-transcription-queue.json", events, transcribe, p25TranscriptionEligible, false)
+}
+func newTranscriptionQueue(root, name string, events *EventStore, transcribe func(context.Context, string) (string, error), eligible func(TransmissionEvent) bool, discover bool) *P25TranscriptionQueue {
+	q := &P25TranscriptionQueue{eligible: eligible, autoDiscover: discover, path: filepath.Join(root, "Data", name), wake: make(chan struct{}, 1), events: events, transcribe: transcribe}
 	data, err := os.ReadFile(q.path)
 	if err == nil {
 		err = json.Unmarshal(data, &q.jobs)
@@ -57,7 +63,7 @@ func (q *P25TranscriptionQueue) snapshot() []P25TranscriptionJob {
 }
 func (q *P25TranscriptionQueue) enqueue(eventID string, retry bool) error {
 	event, ok := q.events.Get(eventID)
-	if !ok || !p25TranscriptionEligible(event) {
+	if !ok || !q.eligible(event) {
 		return fmt.Errorf("call is not eligible for transcription")
 	}
 	q.mu.Lock()
@@ -112,6 +118,8 @@ func (q *P25TranscriptionQueue) run(ctx context.Context) {
 	if q.loadError != nil {
 		return
 	}
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
 	select {
 	case q.wake <- struct{}{}:
 	default:
@@ -121,6 +129,10 @@ func (q *P25TranscriptionQueue) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-q.wake:
+		case <-ticker.C:
+		}
+		if q.autoDiscover {
+			q.discover()
 		}
 		for ctx.Err() == nil && q.processOne(ctx) {
 		}
@@ -154,13 +166,20 @@ func (q *P25TranscriptionQueue) processOne(ctx context.Context) bool {
 	event, ok := q.events.Get(job.EventID)
 	text := ""
 	var err error
-	if !ok || !p25TranscriptionEligible(event) {
+	if !ok || !q.eligible(event) {
 		err = fmt.Errorf("call audio is unavailable or ineligible")
 	} else {
 		text, err = q.transcribe(ctx, *event.AudioPath)
 	}
 	if err == nil && text != "" {
 		err = q.events.UpdateTranscript(job.EventID, text)
+	}
+	if q.autoDiscover && err == nil {
+		state := "complete"
+		if text == "" {
+			state = "no_speech"
+		}
+		err = q.events.updateTranscriptionState(job.EventID, state)
 	}
 	q.mu.Lock()
 	next = append([]P25TranscriptionJob{}, q.jobs...)
@@ -227,4 +246,36 @@ func (q *P25TranscriptionQueue) decorate(page *P25RecordingsPage) {
 func p25TranscriptionEligible(event TransmissionEvent) bool {
 	protocol := strings.ToLower(stringValue(event.ProtocolName))
 	return (protocol == "p25" || protocol == "p25 phase 1" || protocol == "p25 phase 2") && !event.Encrypted && !event.Simulated && event.TalkgroupID != nil && *event.TalkgroupID > 0 && event.AudioPath != nil && *event.AudioPath != ""
+}
+
+func analogTranscriptionEligible(event TransmissionEvent) bool {
+	return event.TranscriptionRequested && !event.Encrypted && !event.Simulated && event.AudioPath != nil && *event.AudioPath != "" && !p25TranscriptionEligible(event)
+}
+func (q *P25TranscriptionQueue) discover() {
+	q.events.mu.RLock()
+	ids := []string{}
+	for _, event := range q.events.events {
+		if q.eligible(event) && event.TranscriptionState != "complete" && event.TranscriptionState != "no_speech" {
+			ids = append(ids, event.ID)
+		}
+	}
+	q.events.mu.RUnlock()
+	for _, id := range ids {
+		if err := q.enqueue(id, false); err != nil {
+			q.mu.Lock()
+			q.persistenceError = err.Error()
+			q.mu.Unlock()
+			return
+		}
+	}
+}
+func (s *EventStore) updateTranscriptionState(id, state string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, i := range s.eventIndicesLocked(id) {
+		event := s.events[i]
+		event.TranscriptionState = state
+		return s.commitEventLocked(i, event)
+	}
+	return ErrNotFound
 }

@@ -83,7 +83,7 @@ func setupRecipes() []installerRecipe {
 			Guide:    "Installs the vendor-neutral SoapySDR runtime. A matching device module is also required. The stream helper is already included in macOS packages; native HackRF and RTL-SDR paths do not require SoapySDR.",
 			GuideURL: "https://github.com/pothosware/SoapySDR"}, tools: []string{"SoapySDRUtil"}, formulae: []string{"soapysdr"}},
 		{component: SetupComponent{ID: "plutosdr", Name: "PlutoSDR receive support", Category: "receiver",
-			Guide:    "Install Analog Devices libiio and the SoapyPlutoSDR module for your platform. GP-SDR then supports USB or network receive, guarded transmit, AGC/manual gain, filter bandwidth, PPM correction, calibration, Tuner, Band Monitor, and Mapper jobs. Clone limits and channel counts are accepted only when the installed driver can open them.",
+			Guide:    "Install Analog Devices libiio and the SoapyPlutoSDR module for your platform. GP-SDR then supports receive-only USB or network operation with AGC/manual gain, filter bandwidth, PPM correction, calibration, Tuner, Band Monitor, and Mapper jobs. Clone limits and channel counts are accepted only when the installed driver can open them.",
 			GuideURL: "https://github.com/pothosware/SoapyPlutoSDR"}},
 		{component: SetupComponent{ID: "transcription", Name: "Transcription", Category: "integration",
 			Guide:    "Installs whisper.cpp and downloads GP-SDR's checksum-pinned English base model. Processing stays on this computer; no account or API key is required.",
@@ -104,7 +104,7 @@ func setupRecipes() []installerRecipe {
 			Guide:    "Install DSD-FME from its upstream project, then place dsd-fme on PATH or in GPSDR_HELPERS. The GP-SDR install guide includes the tested macOS dependency and build commands.",
 			GuideURL: "https://github.com/lwvmobile/dsd-fme"}, tools: []string{"dsd-fme"}},
 		{component: SetupComponent{ID: "dump1090", Name: "dump1090", Category: "decoder",
-			Guide:    "Install a maintained dump1090 build for your operating system and place dump1090 or dump1090-fa on PATH.",
+			Guide:    "Use FlightAware dump1090 with --ifile, --iformat UC8, --raw and --no-fix support.",
 			GuideURL: "https://github.com/flightaware/dump1090"}, tools: []string{"dump1090", "dump1090-fa"}},
 		{component: SetupComponent{ID: "multimon-ng", Name: "multimon-ng", Category: "decoder",
 			Guide:    "Build or install multimon-ng for pager and signaling decoders, then place multimon-ng on PATH.",
@@ -118,11 +118,11 @@ func setupRecipes() []installerRecipe {
 		{component: SetupComponent{ID: "direwolf", Name: "Dire Wolf APRS/AX.25", Category: "decoder",
 			Guide: "Install Dire Wolf for receive-only APRS and AX.25 packet decoding.", GuideURL: "https://github.com/wb2osz/direwolf"}, tools: []string{"direwolf"}},
 		{component: SetupComponent{ID: "dump978", Name: "dump978 UAT", Category: "decoder",
-			Guide: "Install dump978 or dump978-fa for receive-only 978 MHz UAT aircraft decoding.", GuideURL: "https://github.com/ADSBexchange/dump978"}, tools: []string{"dump978", "dump978-fa"}},
+			Guide: "Use the legacy dump978 stdin utility for finite 978 MHz UAT IQ files. The dump978-fa daemon uses a different interface.", GuideURL: "https://github.com/mutability/dump978"}, tools: []string{"dump978"}},
 		{component: SetupComponent{ID: "noaa-apt", Name: "NOAA APT", Category: "decoder",
 			Guide: "Install noaa-apt-console to decode NOAA weather-satellite WAV captures into PNG images.", GuideURL: "https://github.com/martinber/noaa-apt"}, tools: []string{"noaa-apt-console", "noaa-apt"}},
 		{component: SetupComponent{ID: "sstv", Name: "SSTV", Category: "decoder",
-			Guide: "Install a receive-side SSTV decoder such as Open-SSTV to decode WAV audio into PNG images.", GuideURL: "https://github.com/bucknova/Open-SSTV"}, tools: []string{"open-sstv-decode", "sstv-decode", "qsstv"}},
+			Guide: "Install the Open-SSTV file decoder to decode WAV audio into PNG images.", GuideURL: "https://github.com/bucknova/Open-SSTV"}},
 		{component: SetupComponent{ID: "radioreference", Name: "RadioReference", Category: "integration",
 			Guide:    "A Premium subscription and an approved application API key are required. On macOS, save them to Keychain from Settings. Credentials are never stored in shared profiles or Mapper exports.",
 			GuideURL: "https://www.radioreference.com/account/api/apply"}},
@@ -140,10 +140,14 @@ func recipeReady(recipe installerRecipe) bool {
 	if recipe.component.ID == "p25-voice" {
 		return findJMBELibrary("", filepath.Join(userHomeDirectory(), "SDRTrunk")) != ""
 	}
+	if recipe.component.ID == "sstv" {
+		_, err := findSSTVDecoder()
+		return err == nil
+	}
 	if len(recipe.tools) == 0 {
 		return false
 	}
-	if recipe.component.ID == "dump1090" || recipe.component.ID == "ais" || recipe.component.ID == "dump978" || recipe.component.ID == "noaa-apt" || recipe.component.ID == "sstv" {
+	if recipe.component.ID == "dump1090" || recipe.component.ID == "ais" || recipe.component.ID == "dump978" || recipe.component.ID == "noaa-apt" {
 		for _, tool := range recipe.tools {
 			if _, err := findTool(tool); err == nil {
 				return true

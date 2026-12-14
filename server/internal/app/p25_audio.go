@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -97,6 +99,19 @@ func (m *OP25Manager) publishOP25Audio(session string, frame AudioFrame, native,
 	defer m.mu.Unlock()
 	if m.audioSession != session || session == "" {
 		return
+	}
+	if frame.Native != nil && len(m.audioSystems) > 0 {
+		index, err := strconv.Atoi(strings.TrimPrefix(frame.ChannelID, "p25-stream-"))
+		system, ok := m.audioSystems[index]
+		identity := p25ConfiguredIdentity(system)
+		if err != nil || !ok || (identity.NAC != 0 && identity.NAC != frame.Native.NAC) {
+			m.nativeAudioRejected++
+			return
+		}
+		copy := *frame.Native
+		copy.Identity = identity
+		copy.Identity.NAC = copy.NAC
+		frame.Native = &copy
 	}
 	if native {
 		m.nativeAudioPackets++

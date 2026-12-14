@@ -37,6 +37,7 @@ type LocalAIConfig struct {
 type LocalAIStatus struct {
 	ComputeTarget string                    `json:"computeTarget"`
 	Home          HomeComputeStatus         `json:"home"`
+	LiveAnalysis  LiveAnalysisStatus        `json:"liveAnalysis"`
 	RemoteQueue   *DeepAnalysisQueueSummary `json:"remoteQueue,omitempty"`
 	State         string                    `json:"state"`
 	Note          string                    `json:"note"`
@@ -285,7 +286,7 @@ func (a *LocalAIAnalyzer) Analyze(parent context.Context, event TransmissionEven
 	return a.analyzePreferred(parent, event, normalizeLocalAIConfig(config))
 }
 
-func (a *LocalAIAnalyzer) analyzeWithConfig(parent context.Context, event TransmissionEvent, config LocalAIConfig) (SignalIntelligence, error) {
+func (a *LocalAIAnalyzer) analyzeWithConfig(parent context.Context, event TransmissionEvent, config LocalAIConfig, onRequest ...func()) (SignalIntelligence, error) {
 	if !config.Enabled {
 		return SignalIntelligence{}, errors.New("local model analysis is off")
 	}
@@ -295,9 +296,20 @@ func (a *LocalAIAnalyzer) analyzeWithConfig(parent context.Context, event Transm
 	case <-parent.Done():
 		return SignalIntelligence{}, parent.Err()
 	}
+	if err := parent.Err(); err != nil {
+		return SignalIntelligence{}, err
+	}
+	if len(onRequest) != 0 {
+		onRequest[0]()
+	}
+	messages := modelDecoderMetadata(event.DecoderMessages)
+	waveform := event.Analysis
+	if waveform != nil && isModelSuggestion(*waveform) {
+		waveform = nil
+	}
 	metadata := map[string]any{"frequencyHz": event.FrequencyHz, "bandwidthHz": event.BandwidthHz, "observedModulation": event.Modulation,
-		"signalDBFS": event.SignalDBFS, "noiseDBFS": event.NoiseDBFS, "transcript": stringValue(event.Transcript), "callsigns": event.Callsigns,
-		"decoderMessages": event.DecoderMessages, "waveformAnalysis": event.Analysis, "frequencyBand": radioFrequencyBand(event.FrequencyHz), "location": event.Location,
+		"signalDBFS": event.SignalDBFS, "noiseDBFS": event.NoiseDBFS, "transcript": truncateText(stringValue(event.Transcript), 4000), "callsigns": event.Callsigns,
+		"decoderMessages": messages, "waveformAnalysis": waveform, "frequencyBand": radioFrequencyBand(event.FrequencyHz), "location": event.Location,
 		"localReferenceMatches": a.localReferenceMatches(event)}
 	encoded, _ := json.Marshal(metadata)
 	examples := []ConfirmedSignalSample{}
@@ -305,7 +317,13 @@ func (a *LocalAIAnalyzer) analyzeWithConfig(parent context.Context, event Transm
 		examples = a.learning.Similar(event, 5)
 	}
 	for index := range examples {
-		examples[index].IQPath, examples[index].AudioPath = "", ""
+		example := &examples[index]
+		example.IQPath, example.AudioPath = "", ""
+		example.Transcript = truncateText(example.Transcript, 4000)
+		example.DecoderMessages = modelDecoderMetadata(example.DecoderMessages)
+		if example.Analysis != nil && isModelSuggestion(*example.Analysis) {
+			example.Analysis = nil
+		}
 	}
 	exampleData, _ := json.Marshal(examples)
 	prompt := "You are GP-SDR's conservative radio evidence analyst. Correlate only the supplied local DSP, decoder, transcript, frequency and location evidence. Never claim a protocol without decoded frames; label guesses as candidates. Confirmed examples are user-labeled ground truth, but may differ from the current signal. Return JSON with signalFamily, modulation, summary, confidence from 0 to 1, evidence, and callsigns. Use UNKNOWN when evidence is insufficient. Confirmed examples:\n" + string(exampleData) + "\nCurrent evidence:\n" + string(encoded)
@@ -349,8 +367,8 @@ func (a *LocalAIAnalyzer) analyzeWithConfig(parent context.Context, event Transm
 		output.Confidence = minFloat(output.Confidence, .69)
 	}
 	measuredModulation := strings.ToUpper(strings.TrimSpace(event.Modulation))
-	if event.Analysis != nil && event.Analysis.Confidence >= .55 && event.Analysis.Modulation != "" && event.Analysis.Modulation != "UNKNOWN" {
-		measuredModulation = strings.ToUpper(event.Analysis.Modulation)
+	if waveform != nil && waveform.Confidence >= .55 && waveform.Modulation != "" && waveform.Modulation != "UNKNOWN" {
+		measuredModulation = strings.ToUpper(waveform.Modulation)
 	}
 	if measuredModulation != "" && measuredModulation != "AUTO" && measuredModulation != "UNKNOWN" && strings.ToUpper(output.Modulation) != measuredModulation {
 		output.Evidence = append(output.Evidence, "Model modulation corrected to match measured DSP evidence")
@@ -371,6 +389,16 @@ func (a *LocalAIAnalyzer) analyzeWithConfig(parent context.Context, event Transm
 		Summary: summary, Evidence: output.Evidence, Callsigns: mergeUniqueStrings(
 			ExtractCallsigns(strings.Join(output.Callsigns, " ")),
 			ExtractCallsigns(stringValue(event.Transcript)))}, nil
+}
+
+func modelDecoderMetadata(messages []DecoderMessage) []DecoderMessage {
+	copied := append([]DecoderMessage(nil), messages[:min(len(messages), 25)]...)
+	for index := range copied {
+		copied[index].ArtifactPath = ""
+		copied[index].RawText = truncateText(copied[index].RawText, 1000)
+		copied[index].Summary = truncateText(copied[index].Summary, 1000)
+	}
+	return copied
 }
 
 func (a *LocalAIAnalyzer) BenchmarkStatus() LocalAIBenchmarkStatus {

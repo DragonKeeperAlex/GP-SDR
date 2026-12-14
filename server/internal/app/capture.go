@@ -31,6 +31,7 @@ type CaptureSpec struct {
 	PPMCorrection     int
 	LNAGainDB         int
 	VGAGainDB         int
+	IndependentGains  bool // explicit HackRF LNA/VGA controls, including zero
 	AmpEnabled        bool
 	AntennaPower      bool
 	AutoGain          bool
@@ -47,6 +48,9 @@ type CaptureCommand struct {
 // IQ byte stream. Decoder processes never open the SDR directly; the receiver
 // manager owns the one capture process for each physical device.
 func BuildCaptureCommand(device SDRDevice, spec CaptureSpec) (CaptureCommand, error) {
+	if reason := receiverExclusionReason(device); reason != "" {
+		return CaptureCommand{}, errors.New(reason)
+	}
 	if spec.CenterFrequencyHz <= 0 || spec.SampleRateHz <= 0 {
 		return CaptureCommand{}, errors.New("center frequency and sample rate must be positive")
 	}
@@ -62,7 +66,7 @@ func BuildCaptureCommand(device SDRDevice, spec CaptureSpec) (CaptureCommand, er
 		if spec.AutoGain {
 			args = append(args, "--agc", "1")
 		}
-		if spec.GainDB > 0 && !spec.AutoGain {
+		if !spec.AutoGain {
 			args = append(args, "--gain", fmt.Sprintf("%.1f", spec.GainDB))
 		}
 		bandwidth := spec.BandwidthHz
@@ -89,16 +93,16 @@ func BuildCaptureCommand(device SDRDevice, spec CaptureSpec) (CaptureCommand, er
 			args = append(args, "-d", *device.Serial)
 		}
 		vga := spec.VGAGainDB
-		if vga == 0 && spec.GainDB > 0 {
+		if !spec.IndependentGains && vga == 0 && spec.GainDB > 0 {
 			vga = int(spec.GainDB/2) * 2
 		}
-		if vga > 0 {
+		if vga > 0 || spec.IndependentGains {
 			if vga > 62 {
 				vga = 62
 			}
 			args = append(args, "-g", strconv.Itoa(vga))
 		}
-		if spec.LNAGainDB > 0 {
+		if spec.LNAGainDB > 0 || spec.IndependentGains {
 			lna := (spec.LNAGainDB / 8) * 8
 			if lna > 40 {
 				lna = 40
@@ -129,7 +133,7 @@ func BuildCaptureCommand(device SDRDevice, spec CaptureSpec) (CaptureCommand, er
 				args = append(args, "-d", pieces[len(pieces)-1])
 			}
 		}
-		if spec.GainDB > 0 && !spec.AutoGain {
+		if !spec.AutoGain {
 			args = append(args, "-g", fmt.Sprintf("%.1f", spec.GainDB))
 		}
 		if spec.PPMCorrection != 0 {
@@ -165,6 +169,9 @@ type IQStream struct {
 }
 
 func StartIQStream(device SDRDevice, spec CaptureSpec) (*IQStream, error) {
+	if reason := receiverExclusionReason(device); reason != "" {
+		return nil, errors.New(reason)
+	}
 	if device.Driver == "Android USB" {
 		return openPlatformReceiver(device, spec)
 	}
@@ -229,9 +236,7 @@ func configureRTLTCPConnection(conn net.Conn, spec CaptureSpec) error {
 		commands = append(commands, [2]uint32{3, 0})
 	} else {
 		commands = append(commands, [2]uint32{3, 1})
-		if spec.GainDB > 0 {
-			commands = append(commands, [2]uint32{4, uint32(int32(spec.GainDB * 10))})
-		}
+		commands = append(commands, [2]uint32{4, uint32(int32(spec.GainDB * 10))})
 	}
 	if spec.PPMCorrection != 0 {
 		commands = append(commands, [2]uint32{5, uint32(int32(spec.PPMCorrection))})
@@ -266,6 +271,7 @@ func (s *IQStream) Close() error {
 		case closeError = <-s.done:
 		case <-time.After(2 * time.Second):
 			closeError = s.cmd.Process.Kill()
+			<-s.done
 		}
 		if closeError != nil && s.stderr != nil && strings.TrimSpace(s.stderr.String()) != "" {
 			closeError = fmt.Errorf("%w: %s", closeError, strings.TrimSpace(s.stderr.String()))

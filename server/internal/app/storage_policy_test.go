@@ -201,8 +201,8 @@ func TestIQCapIncludesArchiveAndPending(t *testing.T) {
 		}
 	}
 	result := enforceStoragePolicy(root, StoragePolicy{IQCapBytes: 64}, now)
-	if result.FilesRemoved == 0 || fileExists(archive) {
-		t.Fatalf("archive was excluded from the IQ cap: %+v", result)
+	if result.FilesRemoved != 0 || !fileExists(archive) || result.LastError == "" {
+		t.Fatalf("archive/pending preservation or capacity warning failed: %+v", result)
 	}
 	if !fileExists(pending) {
 		t.Fatal("older archive should be removed before pending analysis evidence")

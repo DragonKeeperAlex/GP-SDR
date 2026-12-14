@@ -67,3 +67,82 @@ func TestMapperBackgroundPersistenceErrorVisible(t *testing.T) {
 		t.Fatal("job state write failure hidden")
 	}
 }
+
+func TestMapperConfirmedIdentitySurvivesObservationsAndReload(t *testing.T) {
+	dir := t.TempDir()
+	const frequency = 433_920_000
+	const protocol = "LaCrosse-TX141Bv3"
+	config := MapperConfig{Mode: "discovery", SystemID: "test"}
+	key := mapperScopeKey(frequency, config)
+	manager := NewMapperManager(dir, nil)
+	manager.ObserveJob("first-job", "first-receiver", config, frequency, true, -45, -80, "DIGITAL", "Sensor candidate", "Sensor candidate", "")
+	distance := 2.5
+	manager.SetDecodedMessages(frequency, "rtl-433", []DecoderMessage{{Protocol: protocol, Summary: "valid sensor frame", Confidence: .95}}, key)
+	manager.persistRecords()
+
+	// These later observations reach the journal after the confirmed snapshot.
+	manager.ObserveJob("later-job", "later-receiver", config, frequency, true, -30, -67, "NFM", "Sensor candidate", "Other station", "later transcript")
+	manager.ObserveJob("later-job", "later-receiver", config, frequency, false, -70, -68, "", "", "", "")
+	manager.SetIdentificationEvidence(frequency, "RadioReference import · Other", .99, true, "nearby reference match", &distance, key)
+	manager.SetIdentificationEvidence(frequency, "Built-in band plan", 1, false, "", nil, key)
+	manager.SetDecoderEvidence(frequency, "dsd-fme", "candidate", "no frames", false, key)
+	manager.SetSignalIntelligence(frequency, SignalIntelligence{Engine: "test waveform", Modulation: "NFM", Confidence: .99, Summary: "later waveform evidence"}, key)
+
+	check := func(t *testing.T, mapper *MapperManager) MapperFrequencyRecord {
+		t.Helper()
+		page, err := mapper.QueryRecords(MapperRecordQuery{State: "verified", Type: protocol, Search: "later transcript", JobID: "later-job", DeviceID: "later-receiver"})
+		if err != nil || page.Matched != 1 || len(page.Records) != 1 {
+			t.Fatalf("confirmed identity missing from Verified: %+v, %v", page, err)
+		}
+		record := page.Records[0]
+		if record.ID != key || record.Name != protocol || record.ProtocolName != protocol || record.Modulation != "DIGITAL" ||
+			record.VerificationReason != "Valid "+protocol+" decoder output" ||
+			record.ReferenceDistanceMiles != nil || record.IdentificationSource != "Decoder · rtl-433" ||
+			record.CandidateDecoder != "rtl-433" || record.DetectionStatus != "confirmed" ||
+			!record.DecoderReady || record.DetectionEvidence != "valid sensor frame" {
+			t.Fatalf("confirmed identity changed: %+v", record)
+		}
+		if record.Checks != 3 || record.Hits != 2 || record.DiscoveryChecks != 3 || record.DiscoveryHits != 2 ||
+			record.Occupancy != 2.0/3 || record.LastSeen.Before(record.FirstSeen) ||
+			record.LastCheckedAt.Before(record.LastSeen) || record.LastObservationSequence != 3 ||
+			record.NoiseDBFS != -67 || record.StrongestDBFS != -30 {
+			t.Fatalf("new observation measurements were missed: %+v", record)
+		}
+		return record
+	}
+	if got := check(t, manager); got.AnalysisSummary != "later waveform evidence" || got.Confidence != .95 {
+		t.Fatalf("expected fresh waveform evidence with retained identity confidence: %+v", got)
+	}
+	replayed := NewMapperManager(dir, nil)
+	check(t, replayed)
+	replayed.persistRecords()
+	check(t, NewMapperManager(dir, nil))
+}
+
+func TestMapperDecoderHistoryRestoresLegacyRecordAfterJournalReplay(t *testing.T) {
+	dir := t.TempDir()
+	const frequency = 433_920_000
+	key := mapperEvidenceKey(frequency)
+	manager := NewMapperManager(dir, nil)
+	manager.Observe(frequency, true, -45, -80, "DIGITAL", "Sensor candidate", "Sensor candidate", "")
+	manager.persistRecords()
+	manager.Observe(frequency, true, -30, -67, "NFM", "Sensor candidate", "ISM sensor activity", "")
+	frame := DecoderMessage{DecoderID: "rtl-433", Protocol: "Sensor model", Summary: "valid sensor frame", Confidence: .96}
+	events := &EventStore{events: []TransmissionEvent{
+		{FrequencyHz: frequency, MapperRecordKey: key, DecoderMessages: []DecoderMessage{frame}},
+	}}
+	recovered := NewMapperManager(dir, events)
+	page, err := recovered.QueryRecords(MapperRecordQuery{State: "verified", Type: frame.Protocol})
+	if err != nil || len(page.Records) != 1 {
+		t.Fatalf("historical confirmed identity missing after replay: %+v, %v", page, err)
+	}
+	if got := page.Records[0]; got.Name != frame.Protocol || got.CandidateDecoder != frame.DecoderID ||
+		got.DetectionEvidence != frame.Summary || got.Hits != 2 {
+		t.Fatalf("historical frame evidence did not restore the identity: %+v", got)
+	}
+	recovered.SetDecodedMessages(frequency, frame.DecoderID, []DecoderMessage{{DecoderID: frame.DecoderID, Protocol: "Updated model", Summary: "another valid frame", Confidence: .97}}, key)
+	page, err = recovered.QueryRecords(MapperRecordQuery{State: "verified", Type: "Updated model"})
+	if err != nil || len(page.Records) != 1 || page.Records[0].Name != "Updated model" || page.Records[0].DetectionEvidence != "another valid frame" {
+		t.Fatalf("a newer valid frame did not update identity: %+v, %v", page, err)
+	}
+}

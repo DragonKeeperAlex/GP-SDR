@@ -47,7 +47,8 @@ type p25GrantState struct {
 }
 
 type P25ActiveCall struct {
-	NativeCallID string `json:"nativeCallID,omitempty"`
+	Identity     P25CallIdentity `json:"identity,omitempty"`
+	NativeCallID string          `json:"nativeCallID,omitempty"`
 	// StreamIndex maps OP25's channel_update key to p25-stream-N audio.
 	StreamIndex  int                `json:"-"`
 	TDMASlot     *int               `json:"tdma_slot,omitempty"`
@@ -106,6 +107,49 @@ func sdrTrunkLauncher() string {
 // Start launches SDRTrunk in its supported headless mode with an isolated
 // GP-SDR playlist. SDRTrunk owns the selected radios for the lifetime of the
 // P25 profile and sends decoded audio to the normal system output device.
+// Validate engine and receiver configuration in scratch storage before stopping
+// the currently running session. Runtime process/device faults remain observable.
+func validateP25Routing(profile ScanProfile) error {
+	if len(enabledP25Systems(profile)) > 1 && (os.Getenv("GPSDR_P25_TAGGED_AUDIO") != "1" || strings.EqualFold(os.Getenv("GPSDR_P25_ENGINE"), "sdrtrunk")) {
+		return errors.New("multi-system P25 requires OP25 decoder-tagged audio; legacy and SDRTrunk multi-system attribution are unsupported")
+	}
+	return nil
+}
+
+func preflightP25(profile ScanProfile, plan []ReceiverPlanItem, devices []SDRDevice) error {
+	if err := validateP25Routing(profile); err != nil {
+		return err
+	}
+	engine := strings.ToLower(strings.TrimSpace(os.Getenv("GPSDR_P25_ENGINE")))
+	if engine != "" && engine != "auto" && engine != "op25" && engine != "sdrtrunk" {
+		return errors.New("GPSDR_P25_ENGINE must be auto, op25, or sdrtrunk")
+	}
+	assigned := p25DeviceAssignments(plan, devices)
+	if len(assigned) == 0 {
+		return errors.New("P25 needs an assigned receiver")
+	}
+	if engine == "sdrtrunk" {
+		if len(profile.Settings.P25Receivers) > 0 || p25AssignmentsNeedOP25(assigned) {
+			return errors.New("selected P25 configuration requires OP25")
+		}
+		if _, err := findSDRTrunk(); err != nil {
+			return err
+		}
+		_, err := buildSDRTrunkPlaylistWithTuners(profile, "", nil, nil)
+		return err
+	}
+	if _, err := findOP25(); err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "gpsdr-p25-preflight-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	_, err = buildOP25ConfigurationWithPlan(profile, assignedDevices(plan, devices), plan, dir)
+	return err
+}
+
 func (m *OP25Manager) Start(profile ScanProfile, plan []ReceiverPlanItem, devices []SDRDevice, dataDirectory string) error {
 	m.restartMu.Lock()
 	defer m.restartMu.Unlock()
@@ -116,6 +160,9 @@ func (m *OP25Manager) Start(profile ScanProfile, plan []ReceiverPlanItem, device
 }
 
 func (m *OP25Manager) start(profile ScanProfile, plan []ReceiverPlanItem, devices []SDRDevice, dataDirectory string) error {
+	if err := validateP25Routing(profile); err != nil {
+		return err
+	}
 	m.stop(false)
 	assigned := p25DeviceAssignments(plan, devices)
 	if len(assigned) == 0 {
@@ -503,7 +550,7 @@ func xmlValue(value string) string {
 func p25DeviceAssignments(plan []ReceiverPlanItem, devices []SDRDevice) []p25AssignedDevice {
 	connected := make(map[string]SDRDevice)
 	for _, device := range devices {
-		if device.Connected && device.Available {
+		if device.Connected && device.Available && receiverExclusionReason(device) == "" {
 			connected[device.ID] = device
 		}
 	}
@@ -520,7 +567,7 @@ func p25DeviceAssignments(plan []ReceiverPlanItem, devices []SDRDevice) []p25Ass
 	}
 	if len(result) == 0 {
 		for _, device := range devices {
-			if device.Connected && device.Available {
+			if device.Connected && device.Available && receiverExclusionReason(device) == "" {
 				result = append(result, p25AssignedDevice{Device: device, Role: "control"})
 				break
 			}
@@ -1006,25 +1053,29 @@ func tailText(path string, limit int64) string {
 func (m *OP25Manager) Talkgroups() ([]P25TalkgroupState, error) {
 	m.mu.Lock()
 	profile, configPath, muted := m.profile, m.configPath, cloneMuteMap(m.muted)
+	if m.taggedTalkgroupAudio {
+		muted = nil
+	}
 	m.mu.Unlock()
 	if profile == nil {
 		return nil, nil
 	}
 	items := make([]P25TalkgroupState, 0)
-	seen := make(map[uint32]bool)
+	seen := make(map[string]bool)
 	for _, system := range enabledP25Systems(*profile) {
 		for _, talkgroup := range system.Talkgroups {
 			id := uint32(talkgroup.ID)
-			if id == 0 || seen[id] {
+			key := p25ScopedMixerID(*profile, system.ID, id)
+			if id == 0 || seen[key] {
 				continue
 			}
-			seen[id] = true
+			seen[key] = true
 			items = append(items, P25TalkgroupState{ID: id, AlphaTag: talkgroup.Name, Group: system.Name, Mode: talkgroup.Mode,
 				Priority: 100, Lockout: talkgroup.Encrypted, Scan: talkgroup.Enabled && !talkgroup.Encrypted, Record: true,
 				Mute: talkgroup.Encrypted || !talkgroup.Enabled || muted[id]})
 		}
 	}
-	if configPath != nil {
+	if configPath != nil && len(enabledP25Systems(*profile)) <= 1 {
 		root := filepath.Dir(filepath.Dir(*configPath))
 		files, _ := filepath.Glob(filepath.Join(root, "event_logs", "*_call_events.log"))
 		defaultSystem := "P25"
@@ -1042,10 +1093,11 @@ func (m *OP25Manager) Talkgroups() ([]P25TalkgroupState, error) {
 					continue
 				}
 				id := parseLastDecimal(row[5])
-				if id == 0 || seen[id] {
+				key := p25MixerID(id)
+				if id == 0 || seen[key] {
 					continue
 				}
-				seen[id] = true
+				seen[key] = true
 				items = append(items, P25TalkgroupState{ID: id, AlphaTag: fmt.Sprintf("Talkgroup %d", id), Group: defaultSystem,
 					Mode: "D", Priority: 100, Scan: true, Record: true, Mute: muted[id], Discovered: true})
 			}
@@ -1114,6 +1166,9 @@ func (m *OP25Manager) ActiveCalls() ([]P25ActiveCall, error) {
 			call := P25ActiveCall{Grant: p25GrantState{System: systemName, Protocol: protocol, GroupID: group, SourceID: source,
 				FrequencyHz: uint32(frequencyMHz * 1e6), Encrypted: strings.Contains(strings.ToUpper(row[3]+" "+row[9]), "ENCRYPT")},
 				Talkgroup: byID[group], StartedAt: started, LastHeardAt: last, Following: true}
+			if system, ok := p25SystemEntry(*profile, systemName); ok {
+				call.Identity = p25ConfiguredIdentity(system)
+			}
 			eventID := row[len(row)-1]
 			if existing, ok := byEventID[eventID]; !ok || call.LastHeardAt.After(existing.LastHeardAt) {
 				byEventID[eventID] = call

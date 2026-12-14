@@ -18,26 +18,28 @@ import (
 )
 
 type P25Status struct {
-	TaggedTalkgroupAudio   bool       `json:"taggedTalkgroupAudio"`
-	AudioIdentity          string     `json:"audioIdentity,omitempty"`
-	NativeAudioPackets     uint64     `json:"nativeAudioPackets,omitempty"`
-	SuppressedAudioPackets uint64     `json:"suppressedAudioPackets,omitempty"`
-	State                  string     `json:"state"`
-	Engine                 string     `json:"engine"`
-	Executable             *string    `json:"executable"`
-	ProfileID              *string    `json:"profileID"`
-	ConfigPath             *string    `json:"configPath"`
-	APIURL                 *string    `json:"apiURL,omitempty"`
-	Note                   string     `json:"note"`
-	Reception              string     `json:"reception,omitempty"`
-	ControlChannelHz       float64    `json:"controlChannelHz,omitempty"`
-	ControlSource          string     `json:"controlSource,omitempty"`
-	CaptureRateHz          int        `json:"captureRateHz,omitempty"`
-	AudioState             string     `json:"audioState,omitempty"`
-	AudioFrames            uint64     `json:"audioFrames,omitempty"`
-	AudioSampleRateHz      int        `json:"audioSampleRateHz,omitempty"`
-	AudioLastFrameAt       *time.Time `json:"audioLastFrameAt,omitempty"`
-	FrontendState          string     `json:"frontendState,omitempty"`
+	UncoveredSystems       []string     `json:"uncoveredSystems,omitempty"`
+	Capacity               *P25Capacity `json:"capacity,omitempty"`
+	TaggedTalkgroupAudio   bool         `json:"taggedTalkgroupAudio"`
+	AudioIdentity          string       `json:"audioIdentity,omitempty"`
+	NativeAudioPackets     uint64       `json:"nativeAudioPackets,omitempty"`
+	SuppressedAudioPackets uint64       `json:"suppressedAudioPackets,omitempty"`
+	State                  string       `json:"state"`
+	Engine                 string       `json:"engine"`
+	Executable             *string      `json:"executable"`
+	ProfileID              *string      `json:"profileID"`
+	ConfigPath             *string      `json:"configPath"`
+	APIURL                 *string      `json:"apiURL,omitempty"`
+	Note                   string       `json:"note"`
+	Reception              string       `json:"reception,omitempty"`
+	ControlChannelHz       float64      `json:"controlChannelHz,omitempty"`
+	ControlSource          string       `json:"controlSource,omitempty"`
+	CaptureRateHz          int          `json:"captureRateHz,omitempty"`
+	AudioState             string       `json:"audioState,omitempty"`
+	AudioFrames            uint64       `json:"audioFrames,omitempty"`
+	AudioSampleRateHz      int          `json:"audioSampleRateHz,omitempty"`
+	AudioLastFrameAt       *time.Time   `json:"audioLastFrameAt,omitempty"`
+	FrontendState          string       `json:"frontendState,omitempty"`
 	// ReceiverDeviceIDs is the live P25 assignment, not merely a profile
 	// preference. The web client uses it to avoid rendering controls for a
 	// previously selected receiver after a P25 session has started elsewhere.
@@ -50,6 +52,7 @@ type P25Status struct {
 }
 
 type OP25Manager struct {
+	audioSystems         map[int]P25SystemConfig
 	op25Receivers        []P25ReceiverStatus
 	mu                   sync.Mutex
 	restartMu            sync.Mutex
@@ -170,7 +173,7 @@ func enabledP25Systems(profile ScanProfile) []P25SystemConfig {
 func assignedDevices(plan []ReceiverPlanItem, devices []SDRDevice) []SDRDevice {
 	byID := make(map[string]SDRDevice)
 	for _, device := range devices {
-		if device.Connected && device.Available {
+		if device.Connected && device.Available && receiverExclusionReason(device) == "" {
 			byID[device.ID] = device
 		}
 	}
@@ -204,6 +207,13 @@ func BuildOP25Configuration(profile ScanProfile, devices []SDRDevice, directory 
 
 func buildOP25ConfigurationWithPlan(profile ScanProfile, devices []SDRDevice, plan []ReceiverPlanItem, directory string) ([]byte, error) {
 	systems := enabledP25Systems(profile)
+	names := map[string]bool{}
+	for _, s := range systems {
+		if names[s.Name] {
+			return nil, errors.New("P25 system/site names must be unique for decoder attribution")
+		}
+		names[s.Name] = true
+	}
 	if len(systems) == 0 {
 		return nil, errors.New("profile has no enabled P25 system")
 	}
@@ -224,6 +234,9 @@ func buildOP25ConfigurationWithPlan(profile ScanProfile, devices []SDRDevice, pl
 		audioDevice = "default"
 	}
 	for index, device := range devices {
+		if reason := receiverExclusionReason(device); reason != "" {
+			return nil, errors.New(reason)
+		}
 		name := fmt.Sprintf("sdr%d", index)
 		rate := effectiveOP25DeviceRate(profile, device)
 		configuration.Devices = append(configuration.Devices, op25Device{Arguments: op25DeviceArguments(device), Gains: op25GainsForProfile(profile, device),
@@ -316,6 +329,9 @@ func effectiveOP25DeviceRate(profile ScanProfile, device SDRDevice) int {
 }
 
 func (m *OP25Manager) startOP25(profile ScanProfile, plan []ReceiverPlanItem, devices []SDRDevice, dataDirectory string) error {
+	if err := validateP25Routing(profile); err != nil {
+		return err
+	}
 	started := false
 	defer func() {
 		if !started {
@@ -341,6 +357,15 @@ func (m *OP25Manager) startOP25(profile ScanProfile, plan []ReceiverPlanItem, de
 		captureRateHz = config.Devices[0].Rate
 	}
 	if m.audioHub != nil {
+		m.mu.Lock()
+		m.profile = &profile
+		m.audioSystems = map[int]P25SystemConfig{}
+		for i, ch := range config.Channels {
+			if system, ok := p25SystemEntry(profile, ch.TrunkingSystem); ok {
+				m.audioSystems[i] = system
+			}
+		}
+		m.mu.Unlock()
 		config.Audio.Instances = []op25AudioInstance{}
 		configuration, err = json.MarshalIndent(config, "", "  ")
 		if err != nil {
@@ -378,7 +403,7 @@ func (m *OP25Manager) startOP25(profile ScanProfile, plan []ReceiverPlanItem, de
 	m.engine, m.apiURL = "OP25", nil
 	m.nativeAudioPackets, m.nativeAudioRejected, m.untaggedAudioPackets = 0, 0, 0
 	m.audioFrames, m.audioSamples, m.audioLastAt, m.captureRateHz = 0, 0, time.Time{}, captureRateHz
-	m.taggedTalkgroupAudio = os.Getenv("GPSDR_P25_TAGGED_AUDIO") == "1" && len(config.Trunking.Channels) == 1
+	m.taggedTalkgroupAudio = os.Getenv("GPSDR_P25_TAGGED_AUDIO") == "1"
 	m.op25Calls = nil
 	m.op25Receivers = op25ReceiverConfiguration(config, assignedDevices(plan, devices))
 	m.profile, m.plan, m.devices, m.dataRoot = &profile, append([]ReceiverPlanItem(nil), plan...), append([]SDRDevice(nil), devices...), dataDirectory
@@ -512,6 +537,19 @@ func (m *OP25Manager) op25Status() P25Status {
 			Reception: "searching", Note: "OP25 is checking the configured P25 control channels.", ReceiverDeviceIDs: p25ReceiverDeviceIDs(m.plan, m.devices)}
 		status.AudioState, status.AudioFrames, status.AudioSampleRateHz, status.AudioLastFrameAt = audioState, m.audioFrames, 8000, audioLastAt
 		status.TaggedTalkgroupAudio = m.taggedTalkgroupAudio
+		configured := map[string]bool{}
+		for _, receiver := range m.op25Receivers {
+			configured[receiver.System] = true
+		}
+		capacity := p25Capacity(len(m.op25Receivers), len(configured))
+		status.Capacity = &capacity
+		if m.profile != nil {
+			for _, system := range enabledP25Systems(*m.profile) {
+				if !configured[system.Name] {
+					status.UncoveredSystems = append(status.UncoveredSystems, system.Name)
+				}
+			}
+		}
 		status.NativeAudioPackets = m.nativeAudioPackets
 		status.SuppressedAudioPackets = m.nativeAudioRejected + m.untaggedAudioPackets
 		if os.Getenv("GPSDR_P25_TAGGED_AUDIO") == "1" {
@@ -537,6 +575,9 @@ func (m *OP25Manager) op25Status() P25Status {
 			status.ControlChannelHz = frequency
 			status.ControlSource = "OP25 decoded control messages"
 			status.Note = "P25 control channel locked; waiting for an enabled, unencrypted call."
+		}
+		if len(status.UncoveredSystems) > 0 {
+			status.Note += " Uncovered system/site entries: " + strings.Join(status.UncoveredSystems, ", ") + ". Assign receivers to cover them."
 		}
 		return status
 	}

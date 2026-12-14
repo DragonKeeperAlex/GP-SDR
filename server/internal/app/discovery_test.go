@@ -57,6 +57,22 @@ func TestPlutoSoapyDiscoveryPreservesURIAndSafeLimit(t *testing.T) {
 	}
 }
 
+func TestTezukaReplacesStandardPlutoAndKeepsNativeCS8(t *testing.T) {
+	serial := "ARTAXZBXHAFTNQYI"
+	standard := SDRDevice{ID: "soapy-plutosdr-" + serial, Kind: "PlutoSDR", Serial: &serial, Driver: "SoapySDR:plutosdr", Connected: true}
+	tezuka := SDRDevice{ID: "soapy-tezuka-" + serial, Kind: "PlutoSDR", Serial: &serial, Driver: "SoapySDR:tezuka", Connected: true}
+	unique := uniquePhysicalDevices([]SDRDevice{standard, tezuka})
+	if len(unique) != 1 || unique[0].Driver != "SoapySDR:tezuka" {
+		t.Fatalf("expected Tezuka receive path, got %#v", unique)
+	}
+	if got := kindForDriver("tezuka"); got != "PlutoSDR" {
+		t.Fatalf("unexpected Tezuka device kind %q", got)
+	}
+	if got := plutoSoapyArguments(tezuka, "ip:192.168.4.1"); got != "driver=tezuka,uri=ip:192.168.4.1,tezuka_format=CS8" {
+		t.Fatalf("lost native Tezuka stream format: %q", got)
+	}
+}
+
 func TestParsePlutoFirmwareCapabilities(t *testing.T) {
 	probe := `Channels: 1 Rx, 1 Tx
 Full-duplex: YES

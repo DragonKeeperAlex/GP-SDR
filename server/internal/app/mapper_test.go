@@ -32,7 +32,7 @@ func TestMapperTracksVisitsHitsOccupancyAndLocation(t *testing.T) {
 	if record.Location == nil || record.Location.Latitude != 37.77 || record.Location.Longitude != -122.42 {
 		t.Fatalf("expected approximate location, got %+v", record.Location)
 	}
-	if record.HourlyHits[record.LastSeen.Hour()] != 1 || record.ActivityTimeZone == "" {
+	if record.HourlyHits[record.LastSeen.UTC().Hour()] != 1 || record.ActivityTimeZone == "" {
 		t.Fatalf("expected the active hour and time zone to be recorded: %+v", record)
 	}
 }

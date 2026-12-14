@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -30,24 +29,5 @@ func TestFixtureLibraryPreservesTruthAndSkipsInvalid(t *testing.T) {
 	}
 	if list.Fixtures[0].TrainingEligibility == "" {
 		t.Fatal("truth provenance lost")
-	}
-}
-
-func TestTransmitRejectsBusyBeforeGeneration(t *testing.T) {
-	r := &Runtime{transmit: newTransmitState(), dataDirectory: t.TempDir()}
-	r.transmit.generation.Lock()
-	if _, err := r.Transmit(TransmitRequest{}); err == nil {
-		t.Fatal("parallel preparation accepted")
-	}
-	r.transmit.generation.Unlock()
-	_, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	r.transmit.cancel = cancel
-	if _, err := r.Transmit(TransmitRequest{}); err == nil {
-		t.Fatal("active transmission accepted")
-	}
-	entries, _ := os.ReadDir(r.dataDirectory)
-	if len(entries) != 0 {
-		t.Fatal("busy request generated files")
 	}
 }

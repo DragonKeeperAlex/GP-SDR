@@ -34,6 +34,8 @@ type RFClassifierModel struct {
 }
 
 type RFTrainingReport struct {
+	Abstained    int                `json:"abstained"`
+	Excluded     int                `json:"excluded"`
 	Model        *RFClassifierModel `json:"model,omitempty"`
 	Samples      int                `json:"samples"`
 	Classes      []string           `json:"classes"`
@@ -53,50 +55,96 @@ func sortedClassifierClasses(model *RFClassifierModel) []string {
 	return classes
 }
 
+// Samples form connected source groups: a shared audio file can connect an
+// IQ-backed sample to an event-only sample. Selecting just one key per sample
+// would leak those partially populated aliases into the holdout training set.
+func rfSampleGroups(samples []ConfirmedSignalSample) []int {
+	parent := make([]int, len(samples))
+	for i := range parent {
+		parent[i] = i
+	}
+	var find func(int) int
+	find = func(i int) int {
+		if parent[i] != i {
+			parent[i] = find(parent[i])
+		}
+		return parent[i]
+	}
+	seen := map[string]int{}
+	for i, s := range samples {
+		for _, pair := range [][2]string{{"iq:", s.IQPath}, {"audio:", s.AudioPath}, {"event:", s.EventID}, {"sample:", s.ID}} {
+			if pair[1] == "" {
+				continue
+			}
+			key := pair[0] + pair[1]
+			if previous, ok := seen[key]; ok {
+				parent[find(i)] = find(previous)
+			} else {
+				seen[key] = i
+			}
+		}
+	}
+	for i := range parent {
+		parent[i] = find(i)
+	}
+	return parent
+}
+func fitRFClassifier(samples []ConfirmedSignalSample) *RFClassifierModel {
+	model := &RFClassifierModel{SchemaVersion: 2, TrainedAt: time.Now().UTC(), Seed: 1, FeatureNames: []string{"frequencyGHz", "bandwidthMHz", "signalDBFS/100", "noiseDBFS/100", "deviation100kHz", "amplitudeVariation", "phaseClusterScore"}, Centroids: map[string][]float64{}, Counts: map[string]int{}}
+	for _, s := range samples {
+		centroid := model.Centroids[s.Modulation]
+		if centroid == nil {
+			centroid = make([]float64, 7)
+		}
+		count := model.Counts[s.Modulation]
+		for i, v := range s.RFFeatures {
+			centroid[i] = (centroid[i]*float64(count) + v) / float64(count+1)
+		}
+		model.Centroids[s.Modulation] = centroid
+		model.Counts[s.Modulation] = count + 1
+	}
+	return model
+}
 func trainRFClassifier(samples []ConfirmedSignalSample) (RFTrainingReport, error) {
-	usable := make([]ConfirmedSignalSample, 0, len(samples))
-	for _, sample := range samples {
-		if len(sample.RFFeatures) == 7 && sample.Modulation != "" && sample.Modulation != "UNKNOWN" && sample.ReviewStatus != "rejected" {
-			usable = append(usable, sample)
+	usable := []ConfirmedSignalSample{}
+	for _, s := range samples {
+		if (s.ReviewStatus != "confirmed" && s.ReviewStatus != "corrected") || len(s.RFFeatures) != 7 || s.ID == "" || s.Modulation == "" || s.Modulation == "UNKNOWN" {
+			continue
+		}
+		valid := true
+		for _, v := range s.RFFeatures {
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				valid = false
+			}
+		}
+		if valid {
+			usable = append(usable, s)
 		}
 	}
 	if len(usable) < 2 {
-		return RFTrainingReport{Samples: len(usable), Note: "at least two reviewed samples are required"}, errors.New("not enough reviewed RF samples")
+		return RFTrainingReport{Samples: len(usable), Note: "At least two explicitly confirmed or corrected finite RF samples are required."}, errors.New("not enough reviewed RF samples")
 	}
 	sort.SliceStable(usable, func(i, j int) bool { return usable[i].ID < usable[j].ID })
-	model := &RFClassifierModel{SchemaVersion: 1, TrainedAt: time.Now().UTC(), Seed: 1, FeatureNames: []string{"frequencyGHz", "bandwidthMHz", "signalDBFS", "noiseDBFS", "deviation100kHz", "amplitudeVariation", "phaseClusterScore"}, Centroids: map[string][]float64{}, Counts: map[string]int{}}
-	for _, sample := range usable {
-		centroid := model.Centroids[sample.Modulation]
-		if centroid == nil {
-			centroid = make([]float64, len(sample.RFFeatures))
+	model := fitRFClassifier(usable)
+	report := RFTrainingReport{Model: model, Samples: len(usable), Classes: sortedClassifierClasses(model), TrainCount: len(usable), Excluded: len(samples) - len(usable), Note: "Leave-one-source-out evaluation: every sample sharing an IQ file, audio file or event is excluded together. Unseen classes cannot score correct; ties abstain and count as incorrect. Fixed feature units are listed in the model; this is fixture evaluation, not RF acceptance."}
+	groups := rfSampleGroups(usable)
+	for i, sample := range usable {
+		training := []ConfirmedSignalSample{}
+		for j, candidate := range usable {
+			if groups[j] != groups[i] {
+				training = append(training, candidate)
+			}
 		}
-		count := model.Counts[sample.Modulation]
-		for i, value := range sample.RFFeatures {
-			centroid[i] = (centroid[i]*float64(count) + value) / float64(count+1)
-		}
-		model.Centroids[sample.Modulation], model.Counts[sample.Modulation] = centroid, count+1
-	}
-	classes := make([]string, 0, len(model.Centroids))
-	for class := range model.Centroids {
-		classes = append(classes, class)
-	}
-	sort.Strings(classes)
-	report := RFTrainingReport{Model: model, Samples: len(usable), Classes: classes, TrainCount: len(usable)}
-	// Deterministic leave-one-out evaluation prevents the model from reporting
-	// training accuracy as if it were held-out performance.
-	for _, sample := range usable {
-		if len(usable) < 3 {
-			break
-		}
-		prediction := nearestRFClass(sample.RFFeatures, model, sample.Modulation, model.Counts[sample.Modulation] > 1)
+		prediction := nearestRFClass(sample.RFFeatures, fitRFClassifier(training), "", false)
 		report.HeldOutCount++
+		if prediction == "UNKNOWN" {
+			report.Abstained++
+		}
 		if prediction == sample.Modulation {
 			report.Correct++
 		}
 	}
-	if report.HeldOutCount > 0 {
-		report.Accuracy = float64(report.Correct) / float64(report.HeldOutCount)
-	}
+	report.Accuracy = float64(report.Correct) / float64(report.HeldOutCount)
 	return report, nil
 }
 
@@ -111,7 +159,9 @@ func nearestRFClass(features []float64, model *RFClassifierModel, excluded strin
 			delta := features[i] - centroid[i]
 			distance += delta * delta
 		}
-		if distance < bestDistance {
+		if distance == bestDistance {
+			best = "UNKNOWN"
+		} else if distance < bestDistance {
 			best, bestDistance = class, distance
 		}
 	}
@@ -142,16 +192,27 @@ func loadRFClassifier(dataDirectory string) *RFClassifierModel {
 		return nil
 	}
 	var model RFClassifierModel
-	if json.Unmarshal(data, &model) != nil || model.SchemaVersion != 1 || len(model.Centroids) == 0 {
+	if json.Unmarshal(data, &model) != nil || (model.SchemaVersion != 1 && model.SchemaVersion != 2) || len(model.Centroids) == 0 {
 		return nil
 	}
+	for label, centroid := range model.Centroids {
+		if strings.TrimSpace(label) == "" || len(centroid) != 7 || model.Counts[label] < 1 {
+			return nil
+		}
+		for _, value := range centroid {
+			if math.IsNaN(value) || math.IsInf(value, 0) {
+				return nil
+			}
+		}
+	}
+
 	return &model
 }
 
 // classifierLabel is intentionally conservative: a trained label is only
 // returned when the nearest centroid is sufficiently closer than alternatives.
 func classifierLabel(event TransmissionEvent, model *RFClassifierModel) (string, float64) {
-	if model == nil {
+	if model == nil || len(model.Centroids) < 2 {
 		return "UNKNOWN", 0
 	}
 	features := RFFeatureVector(event)

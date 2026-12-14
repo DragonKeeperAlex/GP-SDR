@@ -86,10 +86,12 @@ type CharacterizationStatus struct {
 }
 
 type CharacterizationManager struct {
-	mu     sync.RWMutex
-	path   string
-	status CharacterizationStatus
-	stop   chan struct{}
+	release func()
+	done    chan struct{}
+	mu      sync.RWMutex
+	path    string
+	status  CharacterizationStatus
+	stop    chan struct{}
 }
 
 func NewCharacterizationManager(dataDirectory string) *CharacterizationManager {
@@ -169,6 +171,9 @@ func validateCharacterizationRequest(request CharacterizationRequest) (Character
 }
 
 func (m *CharacterizationManager) Start(devices []SDRDevice, request CharacterizationRequest, calibrations *CalibrationStore) (CharacterizationStatus, error) {
+	return m.start(devices, request, calibrations, nil)
+}
+func (m *CharacterizationManager) start(devices []SDRDevice, request CharacterizationRequest, calibrations *CalibrationStore, release func()) (CharacterizationStatus, error) {
 	request, err := validateCharacterizationRequest(request)
 	if err != nil {
 		return m.Status(), err
@@ -184,6 +189,10 @@ func (m *CharacterizationManager) Start(devices []SDRDevice, request Characteriz
 	}
 	if len(selected) != len(request.DeviceIDs) {
 		return m.Status(), errors.New("one or more selected receivers are unavailable")
+	}
+	var validation receiverOwnership
+	if err := validation.check(selected, ""); err != nil {
+		return m.Status(), err
 	}
 	m.mu.Lock()
 	if m.status.Running {
@@ -201,6 +210,8 @@ func (m *CharacterizationManager) Start(devices []SDRDevice, request Characteriz
 			TestedMinimumHz: start, TestedMaximumHz: end, TotalPoints: request.Points, Points: []CharacterizationPoint{}}
 	}
 	m.stop = make(chan struct{})
+	m.release = release
+	m.done = make(chan struct{})
 	m.status = CharacterizationStatus{Running: true, StartedAt: &now, ExpectedCompletionAt: &estimated, Request: request,
 		Results: results, MeasurementNotice: characterizationNotice}
 	stop := m.stop
@@ -225,6 +236,13 @@ func characterizationRange(device SDRDevice, request CharacterizationRequest) (f
 }
 
 func (m *CharacterizationManager) run(devices []SDRDevice, request CharacterizationRequest, calibrations *CalibrationStore, stop <-chan struct{}) {
+	m.mu.RLock()
+	done, release := m.done, m.release
+	m.mu.RUnlock()
+	defer close(done)
+	if release != nil {
+		defer release()
+	}
 	var workers sync.WaitGroup
 	for index, device := range devices {
 		workers.Add(1)
@@ -436,11 +454,17 @@ func (m *CharacterizationManager) setDeviceError(index int, message string) {
 
 func (m *CharacterizationManager) Stop() CharacterizationStatus {
 	m.mu.Lock()
+	done := m.done
 	if m.status.Running && m.stop != nil {
 		close(m.stop)
 		m.stop = nil
 	}
 	m.mu.Unlock()
+	if !waitReceiverDone(done) {
+		m.mu.Lock()
+		m.status.LastError = "Receiver release is still pending"
+		m.mu.Unlock()
+	}
 	return m.Status()
 }
 

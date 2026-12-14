@@ -76,3 +76,12 @@
 :root[data-ui-layout="touch"] .settings-card small,
 :root[data-ui-layout="touch"] .range-sync-detail { font-size:12px; }
 :root[data-ui-layout="touch"] .settings-card .check-line { min-height:44px; }
+
+/* Measured 1280x800 controls: reserve the full touch target itself. */
+:root[data-ui-layout="touch"] button {min-width:44px;min-height:44px}
+:root[data-ui-layout="touch"] input[type="range"] {min-height:44px}
+:root[data-ui-layout="touch"] .tuner-readout .tuner-digit-control {grid-template-rows:44px 30px 44px;min-width:44px}
+:root[data-ui-layout="touch"] .tuner-digit-control > button {width:44px;height:44px;min-width:44px;min-height:44px}
+:root[data-ui-layout="touch"] .tuner-digit-readout strong {min-height:118px}
+:root[data-ui-layout="touch"] .tuner-readout {min-height:148px}
+:root[data-ui-layout="touch"] .editor-row.channel {grid-template-columns:minmax(160px,1fr) minmax(100px,.8fr) minmax(80px,.5fr) minmax(100px,.7fr) 64px 44px;gap:10px}

@@ -31,25 +31,41 @@ type DeferredAnalysisLogEntry struct {
 }
 
 type DeferredAnalysisStatus struct {
-	Running        bool                       `json:"running"`
-	Pending        int                        `json:"pending"`
-	Completed      int                        `json:"completed"`
-	Failed         int                        `json:"failed"`
-	StartedAt      *time.Time                 `json:"startedAt,omitempty"`
-	LastError      string                     `json:"lastError,omitempty"`
-	Total          int                        `json:"total"`
-	Groups         int                        `json:"groups"`
-	GroupsDone     int                        `json:"groupsDone"`
-	Current        *DeferredAnalysisCurrent   `json:"current,omitempty"`
-	Active         []DeferredAnalysisCurrent  `json:"active"`
-	Concurrency    int                        `json:"concurrency"`
-	ElapsedSeconds float64                    `json:"elapsedSeconds"`
-	ETASeconds     *float64                   `json:"etaSeconds,omitempty"`
-	Log            []DeferredAnalysisLogEntry `json:"log"`
+	LiveAnalysis       LiveAnalysisStatus         `json:"liveAnalysis"`
+	Failures           []TransmissionEvent        `json:"failures"`
+	Transcription      []P25TranscriptionJob      `json:"transcription"`
+	TranscriptionError string                     `json:"transcriptionError,omitempty"`
+	Running            bool                       `json:"running"`
+	Pending            int                        `json:"pending"`
+	Completed          int                        `json:"completed"`
+	Failed             int                        `json:"failed"`
+	StartedAt          *time.Time                 `json:"startedAt,omitempty"`
+	LastError          string                     `json:"lastError,omitempty"`
+	Total              int                        `json:"total"`
+	Groups             int                        `json:"groups"`
+	GroupsDone         int                        `json:"groupsDone"`
+	Current            *DeferredAnalysisCurrent   `json:"current,omitempty"`
+	Active             []DeferredAnalysisCurrent  `json:"active"`
+	Concurrency        int                        `json:"concurrency"`
+	ElapsedSeconds     float64                    `json:"elapsedSeconds"`
+	ETASeconds         *float64                   `json:"etaSeconds,omitempty"`
+	Log                []DeferredAnalysisLogEntry `json:"log"`
 }
 
 func (r *Runtime) DeferredAnalysisStatus() DeferredAnalysisStatus {
-	pending := len(r.Events.PendingAnalysis(0, ""))
+	pending := len(r.pendingStoredAnalysis(""))
+	failures := r.Events.failedAnalysis(100)
+	var transcription []P25TranscriptionJob
+	var queueError string
+	if r.analogTranscription != nil {
+		transcription = r.analogTranscription.snapshot()
+		r.analogTranscription.mu.Lock()
+		queueError = r.analogTranscription.persistenceError
+		if r.analogTranscription.loadError != nil {
+			queueError = r.analogTranscription.loadError.Error()
+		}
+		r.analogTranscription.mu.Unlock()
+	}
 	r.analysisMu.RLock()
 	defer r.analysisMu.RUnlock()
 	active := make([]DeferredAnalysisCurrent, 0, len(r.analysisActive))
@@ -57,12 +73,16 @@ func (r *Runtime) DeferredAnalysisStatus() DeferredAnalysisStatus {
 		active = append(active, current)
 	}
 	sort.Slice(active, func(i, j int) bool { return active[i].FrequencyHz < active[j].FrequencyHz })
-	status := DeferredAnalysisStatus{Running: r.analysisRunning, Pending: pending, Completed: r.analysisCompleted,
+	status := DeferredAnalysisStatus{LiveAnalysis: r.analysisWork.snapshot(), Failures: failures, Transcription: transcription, TranscriptionError: queueError, Running: r.analysisRunning, Pending: pending, Completed: r.analysisCompleted,
 		Failed: r.analysisFailed, StartedAt: r.analysisStartedAt, LastError: r.analysisLastError, Total: r.analysisTotal,
 		Groups: r.analysisGroups, GroupsDone: r.analysisGroupsDone, Current: r.analysisCurrent, Active: active, Concurrency: r.analysisConcurrency,
 		Log: append([]DeferredAnalysisLogEntry(nil), r.analysisLog...)}
 	if r.analysisStartedAt != nil {
-		status.ElapsedSeconds = time.Since(*r.analysisStartedAt).Seconds()
+		end := time.Now()
+		if r.analysisFinishedAt != nil {
+			end = *r.analysisFinishedAt
+		}
+		status.ElapsedSeconds = end.Sub(*r.analysisStartedAt).Seconds()
 	}
 	done := r.analysisCompleted + r.analysisFailed
 	if r.analysisRunning && done > 0 && r.analysisTotal > done {
@@ -79,19 +99,27 @@ func (r *Runtime) StartDeferredAnalysis(jobID string, concurrency int) (Deferred
 	if concurrency < 0 || concurrency > 16 {
 		return r.DeferredAnalysisStatus(), errors.New("parallel frequency groups must be Auto or between 1 and 16")
 	}
+	r.reconcileOrphanedAnalysis()
 	r.analysisMu.Lock()
+	r.mu.RLock()
+	shuttingDown := r.shuttingDown
+	r.mu.RUnlock()
+	if shuttingDown {
+		r.analysisMu.Unlock()
+		return r.DeferredAnalysisStatus(), errors.New("GP-SDR is shutting down")
+	}
 	if r.analysisRunning {
 		r.analysisMu.Unlock()
 		return r.DeferredAnalysisStatus(), errors.New("deferred analysis is already running")
 	}
-	events := r.Events.PendingAnalysis(0, strings.TrimSpace(jobID))
+	events := r.pendingStoredAnalysis(strings.TrimSpace(jobID))
 	if len(events) == 0 {
 		r.analysisMu.Unlock()
 		return r.DeferredAnalysisStatus(), nil
 	}
 	stop := make(chan struct{})
 	now := time.Now().UTC()
-	r.analysisRunning, r.analysisStop, r.analysisStartedAt = true, stop, &now
+	r.analysisRunning, r.analysisStop, r.analysisStartedAt, r.analysisFinishedAt = true, stop, &now, nil
 	groups := groupDeferredEvents(events)
 	if concurrency == 0 {
 		concurrency = maxInt(2, minInt(8, goruntime.NumCPU()/2))
@@ -125,7 +153,8 @@ func (r *Runtime) StopDeferredAnalysis() DeferredAnalysisStatus {
 func (r *Runtime) runDeferredAnalysis(groups [][]TransmissionEvent, stop <-chan struct{}, concurrency int, jobID string) {
 	defer func() {
 		r.analysisMu.Lock()
-		r.analysisRunning, r.analysisStop = false, nil
+		now := time.Now().UTC()
+		r.analysisRunning, r.analysisStop, r.analysisFinishedAt = false, nil, &now
 		r.analysisCurrent = nil
 		r.analysisActive = nil
 		r.analysisMu.Unlock()
@@ -156,7 +185,7 @@ func (r *Runtime) runDeferredAnalysis(groups [][]TransmissionEvent, stop <-chan 
 				return
 			case <-time.After(2 * time.Second):
 			}
-			groups = groupDeferredEvents(r.Events.PendingAnalysis(0, jobID))
+			groups = groupDeferredEvents(r.pendingStoredAnalysis(jobID))
 			if len(groups) > 0 {
 				r.registerDeferredGroups(groups)
 			}
@@ -169,7 +198,7 @@ func (r *Runtime) runDeferredAnalysis(groups [][]TransmissionEvent, stop <-chan 
 			return
 		default:
 		}
-		groups = groupDeferredEvents(r.Events.PendingAnalysis(0, jobID))
+		groups = groupDeferredEvents(r.pendingStoredAnalysis(jobID))
 		if len(groups) > 0 {
 			r.registerDeferredGroups(groups)
 		}
@@ -218,116 +247,121 @@ func (r *Runtime) runDeferredWave(groups [][]TransmissionEvent, stop <-chan stru
 	workers.Wait()
 }
 
+func (r *Runtime) analysisFailure(event TransmissionEvent, err error) {
+	r.analysisMu.Lock()
+	r.analysisFailed++
+	r.analysisLastError = err.Error()
+	r.appendAnalysisLogLocked("error", event.FrequencyHz, "file", err.Error())
+	r.analysisMu.Unlock()
+}
+
+func (r *Runtime) analysisTransition(event TransmissionEvent, state, message string) bool {
+	if err := r.Events.UpdateAnalysisStatus(event.ID, state, message); err != nil {
+		r.analysisFailure(event, fmt.Errorf("storage commit failed; input preserved: %w", err))
+		r.StopDeferredAnalysis()
+		return false
+	}
+	return true
+}
+
 func (r *Runtime) processDeferredGroup(events []TransmissionEvent, stop <-chan struct{}) {
+	if len(events) == 0 {
+		return
+	}
 	successful := []TransmissionEvent{}
-	finished := false
 	defer func() {
-		if !finished {
-			for _, event := range successful {
-				_ = r.Events.UpdateAnalysisStatus(event.ID, "pending", "")
+		for _, event := range successful {
+			if current, ok := r.Events.Get(event.ID); ok && current.AnalysisStatus == "running" {
+				r.analysisTransition(event, "pending", "Interrupted; input preserved")
 			}
-			r.analysisMu.Lock()
-			r.analysisCompleted -= len(successful)
-			r.analysisMu.Unlock()
+			r.clearAnalysisCurrent(event.ID)
+			r.releaseAnalysis(event.ID)
 		}
 	}()
-	frequency := events[0].FrequencyHz
-	location := deferredLocationLabel(events[0])
-	r.analysisMu.Lock()
-	r.appendAnalysisLogLocked("info", frequency, "group", fmt.Sprintf("Analyzing %d files · %s", len(events), location))
-	r.analysisMu.Unlock()
 	for index, event := range events {
 		select {
 		case <-stop:
-			r.analysisMu.Lock()
-			r.appendAnalysisLogLocked("warning", frequency, "stopped", "Analysis stopped; unprocessed files remain queued")
-			r.analysisMu.Unlock()
 			return
 		default:
 		}
-		r.setAnalysisCurrent(event, location, index+1, len(events), "loading")
-		_ = r.Events.UpdateAnalysisStatus(event.ID, "running", "")
-		if err := r.analyzeStoredEvent(event, stop); err != nil {
-			r.clearAnalysisCurrent(event.ID)
-			if errors.Is(err, context.Canceled) {
-				_ = r.Events.UpdateAnalysisStatus(event.ID, "pending", "")
-				return
-			}
-			_ = r.Events.UpdateAnalysisStatus(event.ID, "error", err.Error())
-			r.analysisMu.Lock()
-			r.analysisFailed++
-			r.analysisLastError = err.Error()
-			r.appendAnalysisLogLocked("error", event.FrequencyHz, "file", err.Error())
-			r.analysisMu.Unlock()
+		if !r.analysisWork.claim(event, "stored") {
 			continue
 		}
-		// Keep the event running/recoverable until group analysis and cleanup finish.
-		successful = append(successful, event)
-		resultMessage := fmt.Sprintf("File %d of %d processed", index+1, len(events))
-		if current, ok := r.Events.Get(event.ID); ok {
-			parts := []string{}
-			if len(current.DecoderMessages) > 0 {
-				parts = append(parts, fmt.Sprintf("%d decoded messages", len(current.DecoderMessages)))
-			}
-			if current.Transcript != nil && strings.TrimSpace(*current.Transcript) != "" {
-				parts = append(parts, "transcript captured")
-			}
-			if current.Analysis != nil && strings.TrimSpace(current.Analysis.SignalFamily) != "" {
-				parts = append(parts, fmt.Sprintf("%s · %.0f%%", current.Analysis.SignalFamily, current.Analysis.Confidence*100))
-			}
-			if len(parts) > 0 {
-				resultMessage += " · " + strings.Join(parts, " · ")
-			}
+		current, exists := r.Events.Get(event.ID)
+		if !exists || current.AnalysisStatus != "pending" || r.deepQueue.hasLiveJob(event.ID) {
+			r.releaseAnalysis(event.ID)
+			continue
 		}
-		r.analysisMu.Lock()
-		r.analysisCompleted++
-		r.appendAnalysisLogLocked("success", event.FrequencyHz, "file", resultMessage)
-		r.analysisMu.Unlock()
+		r.setAnalysisCurrent(event, deferredLocationLabel(event), index+1, len(events), "loading")
+		if !r.analysisTransition(event, "running", "") {
+			r.clearAnalysisCurrent(event.ID)
+			r.releaseAnalysis(event.ID)
+			return
+		}
+		err := r.analyzeStoredEvent(current, stop)
+		if err == nil {
+			successful = append(successful, event)
+			r.clearAnalysisCurrent(event.ID)
+			continue
+		}
+		state := "error"
+		if errors.Is(err, context.Canceled) {
+			state, err = "pending", errors.New("Interrupted; input preserved")
+		}
+		committed := r.analysisTransition(event, state, err.Error())
 		r.clearAnalysisCurrent(event.ID)
+		r.releaseAnalysis(event.ID)
+		if !committed || state == "pending" {
+			return
+		}
+		r.analysisFailure(event, err)
 	}
 	combineErr := r.combineDeferredGroup(successful, stop)
 	if errors.Is(combineErr, context.Canceled) {
 		return
 	}
-	select {
-	case <-stop:
-		return
-	default:
-	}
 	for _, event := range successful {
-		err := combineErr
-		if err == nil {
-			err = r.finalizeDeferredEvidence(event)
+		select {
+		case <-stop:
+			return
+		default:
 		}
+		if combineErr != nil {
+			if !r.analysisTransition(event, "error", combineErr.Error()) {
+				return
+			}
+			r.clearAnalysisCurrent(event.ID)
+			r.analysisFailure(event, combineErr)
+			continue
+		}
+		// Every result and completion must be durable before any input cleanup.
+		if !r.analysisTransition(event, "complete", "") {
+			return
+		}
+		r.setAnalysisCurrent(event, deferredLocationLabel(event), 0, 0, "retention cleanup")
+		err := r.finalizeDeferredEvidence(event)
+		r.clearAnalysisCurrent(event.ID)
 		if err != nil {
-			_ = r.Events.UpdateAnalysisStatus(event.ID, "error", err.Error())
-			r.analysisMu.Lock()
-			r.analysisCompleted--
-			r.analysisFailed++
-			r.analysisLastError = err.Error()
-			r.appendAnalysisLogLocked("error", event.FrequencyHz, "retention", err.Error())
-			r.analysisMu.Unlock()
-		} else {
-			_ = r.Events.UpdateAnalysisStatus(event.ID, "complete", "")
+			if !r.analysisTransition(event, "error", "Retention: "+err.Error()) {
+				return
+			}
+			r.analysisFailure(event, err)
+			continue
 		}
+		r.analysisMu.Lock()
+		r.analysisCompleted++
+		r.appendAnalysisLogLocked("success", event.FrequencyHz, "complete", "Results committed; retention finished")
+		r.analysisMu.Unlock()
 	}
-	finished = true
-	r.clearAnalysisCurrent(events[len(events)-1].ID)
 	r.analysisMu.Lock()
 	r.analysisGroupsDone++
-	if combineErr != nil {
-		r.analysisLastError = combineErr.Error()
-		r.appendAnalysisLogLocked("error", frequency, "group", combineErr.Error())
-	} else {
-		r.appendAnalysisLogLocked("info", frequency, "group", "Frequency group processing finished")
-	}
 	r.analysisMu.Unlock()
 }
 
 func groupDeferredEvents(events []TransmissionEvent) [][]TransmissionEvent {
 	groups := map[string][]TransmissionEvent{}
 	for _, event := range events {
-		key := fmt.Sprintf("%.0f|%s", event.FrequencyHz, deferredLocationKey(event))
+		key := fmt.Sprintf("%.0f|%s|%s", event.FrequencyHz, deferredLocationKey(event), event.MapperRecordKey)
 		groups[key] = append(groups[key], event)
 	}
 	keys := make([]string, 0, len(groups))
@@ -347,7 +381,7 @@ func deferredLocationKey(event TransmissionEvent) string {
 	if event.Location == nil {
 		return "unknown"
 	}
-	// A tenth of a degree keeps nearby captures together while separating distinct receive areas.
+	// Legacy captures retain their receive-area grouping. New MapperRecordKey values separate exact configured scope.
 	return fmt.Sprintf("%.1f,%.1f", event.Location.Latitude, event.Location.Longitude)
 }
 func deferredLocationLabel(event TransmissionEvent) string {
@@ -383,6 +417,13 @@ func (r *Runtime) setAnalysisCurrent(event TransmissionEvent, location string, f
 func (r *Runtime) clearAnalysisCurrent(eventID string) {
 	r.analysisMu.Lock()
 	delete(r.analysisActive, eventID)
+	if r.analysisCurrent != nil && r.analysisCurrent.EventID == eventID {
+		r.analysisCurrent = nil
+		for _, current := range r.analysisActive {
+			r.analysisCurrent = &current
+			break
+		}
+	}
 	r.analysisMu.Unlock()
 }
 
@@ -428,15 +469,19 @@ func (r *Runtime) combineDeferredGroup(events []TransmissionEvent, stop <-chan s
 		}
 	}()
 	r.setAnalysisCurrent(combined, deferredLocationLabel(combined), len(events), len(events), "combining evidence")
+	defer r.clearAnalysisCurrent(combined.ID)
 	analysis, err := r.localAI.Analyze(ctx, combined)
 	if err != nil {
 		return fmt.Errorf("combine group evidence: %w", err)
 	}
+	at := time.Now().UTC()
 	for _, event := range events {
-		_ = r.Events.UpdateAnalysis(event.ID, analysis)
+		if _, err := r.Events.updateModelSuggestion(event.ID, analysis, at, false); err != nil {
+			return err
+		}
 	}
 	if r.mapper != nil {
-		r.mapper.SetSignalIntelligence(combined.FrequencyHz, analysis)
+		r.mapper.setModelSuggestion(combined.FrequencyHz, analysis, at, combined.MapperRecordKey)
 	}
 	return nil
 }
@@ -459,11 +504,12 @@ func (r *Runtime) analyzeStoredEvent(event TransmissionEvent, stop <-chan struct
 		if err != nil {
 			return err
 		}
-		if err := r.Events.UpdateAudioPath(event.ID, path); err != nil {
-			return err
-		}
 		event.AudioPath = ptr(path)
-		if err := r.Events.UpdateAnalysis(event.ID, analysis); err != nil {
+		event.Analysis = &analysis
+		if event.isMapperEvent() {
+			event.RequestedDecoder = mapperDecoderRequest(event.FrequencyHz, event.RequestedDecoder, &analysis)
+		}
+		if err := r.Events.updateAnalysis(event.ID, analysis, path, event.RequestedDecoder); err != nil {
 			return err
 		}
 	}
@@ -495,22 +541,28 @@ func (r *Runtime) analyzeStoredEvent(event TransmissionEvent, stop <-chan struct
 			}
 		}
 	}
-	if candidate, ok := decoderCandidate(event.FrequencyHz, event.RequestedDecoder); ok && r.decoderReady(candidate.DecoderID) {
+	requestedDecoder := event.RequestedDecoder
+	if event.isMapperEvent() {
+		requestedDecoder = mapperDecoderRequest(event.FrequencyHz, requestedDecoder, event.Analysis)
+	}
+	if candidate, ok := decoderCandidate(event.FrequencyHz, requestedDecoder); ok && r.decoderReady(candidate.DecoderID) {
 		r.setAnalysisCurrent(event, deferredLocationLabel(event), 0, 0, "decoder · "+candidate.DecoderID)
 		messages, err := runCandidateDecoder(ctx, candidate.DecoderID, audio, audioRate, stringValue(event.IQPath), event.FrequencyHz, spec)
 		if err != nil {
 			return fmt.Errorf("decoder %s: %w", candidate.DecoderID, err)
 		}
 		if len(messages) > 0 {
-			_ = r.Events.UpdateDecoderMessages(event.ID, messages)
+			if err := r.Events.UpdateDecoderMessages(event.ID, messages); err != nil {
+				return err
+			}
 			if r.mapper != nil {
-				r.mapper.SetDecodedMessages(event.FrequencyHz, candidate.DecoderID, messages)
+				r.mapper.SetDecodedMessages(event.FrequencyHz, candidate.DecoderID, messages, event.MapperRecordKey)
 			}
 		} else if r.mapper != nil {
 			// A decoder that ran successfully but emitted no valid frames is useful
 			// negative evidence. Keep the requested decoder visible without treating
 			// its broad RF-band nomination as a protocol identification.
-			r.mapper.SetDecoderEvidence(event.FrequencyHz, candidate.DecoderID, "candidate", candidate.DecoderID+" completed with no valid frames", true)
+			r.mapper.SetDecoderEvidence(event.FrequencyHz, candidate.DecoderID, "candidate", candidate.DecoderID+" completed with no valid frames", true, event.MapperRecordKey)
 		}
 	}
 	if event.AudioPath != nil && ctx.Err() == nil && r.transcriber != nil {
@@ -525,9 +577,11 @@ func (r *Runtime) analyzeStoredEvent(event TransmissionEvent, stop <-chan struct
 				return fmt.Errorf("transcription: %w", err)
 			}
 			if strings.TrimSpace(transcript) != "" {
-				_ = r.Events.UpdateTranscript(event.ID, transcript)
+				if err := r.Events.UpdateTranscript(event.ID, transcript); err != nil {
+					return err
+				}
 				if r.mapper != nil {
-					r.mapper.SetTranscript(event.FrequencyHz, transcript)
+					r.mapper.SetTranscript(event.FrequencyHz, transcript, event.MapperRecordKey)
 				}
 			}
 		} else {
@@ -548,16 +602,19 @@ func (r *Runtime) analyzeStoredEvent(event TransmissionEvent, stop <-chan struct
 					r.localAI.mu.RLock()
 					remoteEnabled := r.localAI.config.RemoteEnabled
 					r.localAI.mu.RUnlock()
-					if remoteEnabled && r.deepQueue != nil {
+					if ctx.Err() == nil && remoteEnabled && r.deepQueue != nil {
 						if _, _, queueErr := r.deepQueue.Enqueue(current); queueErr == nil {
 							go r.ProcessDeepAnalysis(context.Background(), 1)
 						}
 					}
 					return fmt.Errorf("model analysis: %w", err)
 				}
-				_ = r.Events.UpdateAnalysis(event.ID, analysis)
+				at := time.Now().UTC()
+				if _, err := r.Events.updateModelSuggestion(event.ID, analysis, at, false); err != nil {
+					return err
+				}
 				if r.mapper != nil {
-					r.mapper.SetSignalIntelligence(event.FrequencyHz, analysis)
+					r.mapper.setModelSuggestion(event.FrequencyHz, analysis, at, event.MapperRecordKey)
 				}
 			}
 		}
@@ -571,12 +628,63 @@ func (r *Runtime) analyzeStoredEvent(event TransmissionEvent, stop <-chan struct
 func (r *Runtime) finalizeDeferredEvidence(event TransmissionEvent) error {
 	current, ok := r.Events.Get(event.ID)
 	if ok && current.IQPath != nil {
-		r.setAnalysisCurrent(event, deferredLocationLabel(event), 0, 0, "retention cleanup")
-		path, _, err := finalizeIQEvidence(*current.IQPath, current)
+		original := *current.IQPath
+		_, _, err := finalizeIQEvidence(original, current, func(path string) error { return r.Events.UpdateIQPath(event.ID, path) })
 		if err != nil {
+			// A failed move preserves its source; restore the pointer when possible.
+			if fileExists(original) {
+				err = errors.Join(err, r.Events.UpdateIQPath(event.ID, original))
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *EventStore) failedAnalysis(limit int) []TransmissionEvent {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := []TransmissionEvent{}
+	for i := len(s.events) - 1; i >= 0 && len(out) < limit; i-- {
+		if s.events[i].AnalysisStatus == "error" {
+			out = append(out, s.events[i])
+		}
+	}
+	return out
+}
+
+func (r *Runtime) RetryStoredAnalysis(ids []string) error {
+	r.analysisMu.Lock()
+	defer r.analysisMu.Unlock()
+	if r.analysisRunning {
+		return errors.New("stop analysis before retrying failed files")
+	}
+	if len(ids) == 0 || len(ids) > 100 {
+		return errors.New("select between 1 and 100 failed files")
+	}
+	selected := make(map[string]bool, len(ids))
+	defer func() {
+		for id := range selected {
+			r.releaseAnalysis(id)
+		}
+	}()
+	for _, id := range ids {
+		if selected[id] {
+			continue
+		}
+		if !r.analysisWork.claim(TransmissionEvent{ID: id}, "requeue") {
+			return fmt.Errorf("%s is already being analyzed", id)
+		}
+		selected[id] = true
+		event, ok := r.Events.Get(id)
+		if !ok || (event.AnalysisStatus != "error" && event.AnalysisStatus != "pending") || r.deepQueue.hasLiveJob(id) {
+			return fmt.Errorf("%s is not available for stored analysis", id)
+		}
+	}
+	for id := range selected {
+		if err := r.Events.UpdateAnalysisStatus(id, "pending", ""); err != nil {
 			return err
 		}
-		return r.Events.UpdateIQPath(event.ID, path)
 	}
 	return nil
 }

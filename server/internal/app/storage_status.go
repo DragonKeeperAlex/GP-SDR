@@ -25,9 +25,9 @@ func (r *Runtime) refreshStorageStatus() {
 			r.storagePruning = true
 			r.mu.Unlock()
 			if policy.AutoCleanup {
-				lastCleanup = enforceStoragePolicy(directory, policy, time.Now())
+				lastCleanup = enforceStoragePolicy(directory, policy, time.Now(), r.Events.protectedMedia())
 			} else {
-				lastCleanup = enforceQuarantinePolicy(directory, policy, time.Now())
+				lastCleanup = enforceQuarantinePolicy(directory, policy, time.Now(), r.Events.protectedMedia())
 			}
 			if _, err := r.Events.ReconcileRemovedMedia(); err != nil {
 				if lastCleanup.LastError != "" {
@@ -85,7 +85,7 @@ func (r *Runtime) CleanStorageNow() (StorageStatus, error) {
 	r.storagePruning = true
 	policy, directory := r.storagePolicy, r.dataDirectory
 	r.mu.Unlock()
-	result := enforceStoragePolicy(directory, policy, time.Now())
+	result := enforceStoragePolicy(directory, policy, time.Now(), r.Events.protectedMedia())
 	if _, err := r.Events.ReconcileRemovedMedia(); err != nil {
 		if result.LastError != "" {
 			result.LastError += " · "
@@ -116,7 +116,8 @@ func calculateStorageStatus(dataDirectory string) StorageStatus {
 	status.IQRetainedBytes = directoryBytes(filepath.Join(dataDirectory, "IQ", "Retained"))
 	status.IQQuarantineBytes = directoryBytes(filepath.Join(dataDirectory, "IQ", "Quarantine"))
 	status.ProfileBytes = directoryBytes(filepath.Join(dataDirectory, "Profiles"))
-	status.TotalBytes = status.JournalBytes + status.RecordingBytes + status.IQBytes + status.ProfileBytes
+	status.ImageBytes = directoryBytes(filepath.Join(dataDirectory, "Images"))
+	status.TotalBytes = status.ImageBytes + status.JournalBytes + status.RecordingBytes + status.IQBytes + status.ProfileBytes
 	return status
 }
 

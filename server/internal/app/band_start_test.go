@@ -35,7 +35,7 @@ func TestStartOnDeviceUsesRuntimeOnlyOpenMonitor(t *testing.T) {
 	if profile.Settings.MonitorOpen {
 		t.Fatal("saved profile unexpectedly has a runtime monitor flag")
 	}
-	if err := runtime.StartOnDevice(profile.ID, "demo-hackrf", nil); err != nil {
+	if err := runtime.StartOnDevice(profile.ID, "simulator-0", nil); err != nil {
 		t.Fatal(err)
 	}
 	runtime.mu.RLock()
@@ -67,13 +67,13 @@ func TestStartOnDevicePinsOneReceiverForP25(t *testing.T) {
 	if profile.ID == "" {
 		t.Fatal("built-in EBRCS profile missing")
 	}
-	if err := runtime.StartOnDevice(profile.ID, "demo-hackrf", nil); err != nil {
+	if err := runtime.StartOnDevice(profile.ID, "simulator-0", nil); err != nil {
 		t.Fatalf("selected single-receiver P25 start failed: %v", err)
 	}
 	runtime.mu.RLock()
 	plan := append([]ReceiverPlanItem(nil), runtime.plan...)
 	runtime.mu.RUnlock()
-	if len(plan) != 1 || plan[0].Role != "control" || plan[0].DeviceID == nil || *plan[0].DeviceID != "demo-hackrf" {
+	if len(plan) != 1 || plan[0].Role != "control" || plan[0].DeviceID == nil || *plan[0].DeviceID != "simulator-0" {
 		t.Fatalf("P25 selection did not reserve one control receiver: %#v", plan)
 	}
 }

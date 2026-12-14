@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -27,13 +28,24 @@ type surveyTargetBatch struct {
 	SampleRate int
 }
 
+const (
+	// This prefilter precedes classification and the configured detection margin.
+	surveyPreliminaryMarginDB = 3.0
+	mapperQuietWriteLimit     = 64
+)
+
 type mapperRunContext struct {
-	Capture        CaptureInterval
-	JobID          string
-	SessionID      uint64
-	Config         MapperConfig
-	Identification mapperIdentification
-	Tuning         *mapperAdaptiveTuning
+	Failure             error
+	ReceiverSession     string
+	PreviousCapture     *CaptureInterval
+	NativeSchedule      bool
+	ConsecutiveFailures *int
+	Capture             CaptureInterval
+	JobID               string
+	SessionID           uint64
+	Config              MapperConfig
+	Identification      mapperIdentification
+	Tuning              *mapperAdaptiveTuning
 }
 
 func surveyTargets(profile ScanProfile) []surveyTarget {
@@ -157,6 +169,12 @@ func maximumCaptureRate(device SDRDevice) int {
 	maximum := 20_000_000
 	if device.SampleRateLimit != nil && *device.SampleRateLimit > 0 {
 		maximum = int(*device.SampleRateLimit)
+	}
+	if strings.EqualFold(device.Kind, "RTL-SDR") || strings.EqualFold(device.Kind, "RTL-TCP") {
+		maximum = min(maximum, 3_200_000)
+	}
+	if strings.EqualFold(device.Kind, "HackRF") {
+		maximum = min(maximum, 20_000_000)
 	}
 	return maximum
 }
@@ -331,6 +349,12 @@ func measureSurveyTarget(data []byte, format SampleFormat, sampleRate int, cente
 }
 
 func captureWindow(device SDRDevice, spec CaptureSpec, duration time.Duration, stop <-chan struct{}) ([]byte, SampleFormat, error) {
+	startupAllowance := 4 * time.Second
+	// Pluto's Soapy driver enumerates USB and network contexts before opening
+	// a stream. Measured cold starts exceed the normal four-second allowance.
+	if device.Kind == "PlutoSDR" && strings.HasPrefix(device.Driver, "SoapySDR:") {
+		startupAllowance = 20 * time.Second
+	}
 	stream, err := StartIQStream(device, spec)
 	if err != nil {
 		return nil, "", err
@@ -356,12 +380,12 @@ func captureWindow(device SDRDevice, spec CaptureSpec, duration time.Duration, s
 	case outcome := <-done:
 		_ = stream.Close()
 		if outcome.err != nil {
-			return nil, stream.Format, fmt.Errorf("incomplete capture: %d of %d bytes: %w", outcome.count, byteCount, outcome.err)
+			return data[:outcome.count], stream.Format, fmt.Errorf("incomplete capture: %d of %d bytes: %w", outcome.count, byteCount, outcome.err)
 		}
 		return data[:outcome.count], stream.Format, nil
-	case <-time.After(duration + 4*time.Second):
+	case <-time.After(duration + startupAllowance):
 		_ = stream.Close()
-		return nil, stream.Format, fmt.Errorf("receiver did not provide samples within %.1f seconds", (duration + 4*time.Second).Seconds())
+		return nil, stream.Format, fmt.Errorf("receiver did not provide samples within %.1f seconds", (duration + startupAllowance).Seconds())
 	}
 }
 
@@ -426,6 +450,9 @@ func mapperJobTargets(job MapperJob, records []MapperFrequencyRecord) ([]surveyT
 			cutoff = time.Now().Add(-time.Duration(config.IdentifySeenWithinHours) * time.Hour)
 		}
 		for _, record := range records {
+			if (config.IncludeLocation || config.SystemID != "" || config.SiteID != "") && record.ID != "" && record.ID != mapperScopeKey(record.FrequencyHz, config) {
+				continue
+			}
 			hits, _, occupancy := mapperIdentifyHistory(record, config.IdentifyHitSource)
 			if hits < config.IdentifyMinimumHits || occupancy < config.IdentifyMinimumOccupancy ||
 				config.StartHz > 0 && record.FrequencyHz < config.StartHz || config.EndHz > 0 && record.FrequencyHz > config.EndHz ||
@@ -493,8 +520,18 @@ func mapperJobTargets(job MapperJob, records []MapperFrequencyRecord) ([]surveyT
 	}
 	targets := make([]surveyTarget, 0, count)
 	dwell := time.Duration(config.DwellMilliseconds) * time.Millisecond
-	for frequency := config.StartHz; frequency <= config.EndHz+config.StepHz*.001; frequency += config.StepHz {
-		targets = append(targets, surveyTarget{FrequencyHz: frequency, BandwidthHz: mapperDetectionBandwidth(config, frequency), Mode: firstNonEmpty(config.PreferredMode, "auto"), Label: job.Name, Dwell: dwell, Decoder: optionalString(config.PreferredDecoder)})
+	if len(config.Ranges) == 0 {
+		for frequency := config.StartHz; frequency <= config.EndHz+config.StepHz*.001; frequency += config.StepHz {
+			targets = append(targets, mapperDiscoveryTarget(job, frequency, dwell))
+		}
+		return targets, nil
+	}
+	for index := 0; index < count; index++ {
+		frequency := config.StartHz + float64(index)*config.StepHz
+		if frequency > config.EndHz {
+			break
+		}
+		targets = append(targets, mapperDiscoveryTarget(job, frequency, dwell))
 	}
 	return targets, nil
 }
@@ -544,6 +581,12 @@ func mapperDetectionBandwidth(config MapperConfig, frequencyHz float64) float64 
 	}
 }
 
+func mapperDiscoveryTarget(job MapperJob, frequency float64, dwell time.Duration) surveyTarget {
+	config := job.Config
+	return surveyTarget{FrequencyHz: frequency, BandwidthHz: mapperDetectionBandwidth(config, frequency),
+		Mode: firstNonEmpty(config.PreferredMode, "auto"), Label: job.Name, Dwell: dwell, Decoder: optionalString(config.PreferredDecoder)}
+}
+
 func mapperIdentifyHistory(record MapperFrequencyRecord, source string) (hits, checks int, occupancy float64) {
 	hits, checks = record.DiscoveryHits, record.DiscoveryChecks
 	if source == "combined" {
@@ -560,10 +603,36 @@ func mapperIdentifyHistory(record MapperFrequencyRecord, source string) (hits, c
 }
 
 func (r *Runtime) mapperJobLoop(job MapperJob, device SDRDevice, handle *mapperJobRuntime) {
+	var runError error
+	defer func() {
+		if handle.release != nil {
+			handle.release()
+		}
+		r.mu.Lock()
+		if r.mapperJobs[job.ID] == handle {
+			delete(r.mapperJobs, job.ID)
+		}
+		shuttingDown, preempted := r.shuttingDown, handle.preempted
+		if handle.done != nil {
+			close(handle.done)
+		}
+		r.mu.Unlock()
+		// Receiver ownership ends before optional analysis examines saved
+		// files. Queue backlog and analysis locks cannot delay confirmed stop.
+		if !shuttingDown && !preempted && runError == nil && job.Config.AnalysisPolicy == "after-job" {
+			_, _ = r.StartDeferredAnalysis(job.ID, 0)
+		}
+	}()
+	if handle.scheduler != nil {
+		sessionID, err := r.runNativeMapper(job, device, handle)
+		runError = err
+		r.finishMapperJob(job.ID, sessionID, err)
+		return
+	}
 	if !job.Config.ScheduleEnabled {
-		stopped, sessionID, err := r.mapperJobPhase(job, device, handle, 0)
-		_ = stopped
-		r.finishMapperJob(job.ID, handle, sessionID, err)
+		_, sessionID, err := r.mapperJobPhase(job, device, handle, 0)
+		runError = err
+		r.finishMapperJob(job.ID, sessionID, err)
 		return
 	}
 	phases := []struct {
@@ -579,12 +648,13 @@ func (r *Runtime) mapperJobLoop(job MapperJob, device SDRDevice, handle *mapperJ
 			phaseJob.Config.Mode = phase.mode
 			stopped, sessionID, err := r.mapperJobPhase(phaseJob, device, handle, phase.duration)
 			if stopped || err != nil {
-				r.finishMapperJob(job.ID, handle, sessionID, err)
+				runError = err
+				r.finishMapperJob(job.ID, sessionID, err)
 				return
 			}
 		}
 		if !job.Config.ScheduleRepeat {
-			r.finishMapperJob(job.ID, handle, 0, nil)
+			r.finishMapperJob(job.ID, 0, nil)
 			return
 		}
 	}
@@ -593,7 +663,10 @@ func (r *Runtime) mapperJobLoop(job MapperJob, device SDRDevice, handle *mapperJ
 // mapperJobPhase owns one bounded Discovery or Identify phase. A zero duration
 // preserves the traditional loop-until-stopped behavior.
 func (r *Runtime) mapperJobPhase(job MapperJob, device SDRDevice, handle *mapperJobRuntime, phaseDuration time.Duration) (bool, uint64, error) {
-	targets, err := mapperJobTargets(job, r.mapper.Status().Records)
+	if err := r.mapper.recoveryError(); err != nil {
+		return false, 0, err
+	}
+	targets, err := mapperJobTargets(job, r.mapper.RecordSnapshot())
 	if err != nil {
 		return false, 0, err
 	}
@@ -605,7 +678,7 @@ func (r *Runtime) mapperJobPhase(job MapperJob, device SDRDevice, handle *mapper
 	sessionID := r.mapper.BeginJobSession(job.ID, len(targets), len(batches))
 	phaseEnds := time.Time{}
 	if phaseDuration > 0 {
-		phaseEnds = time.Now().Add(phaseDuration)
+		phaseEnds = r.mapperTime().Add(phaseDuration)
 	}
 	var phaseEndsPointer *time.Time
 	if !phaseEnds.IsZero() {
@@ -617,12 +690,19 @@ func (r *Runtime) mapperJobPhase(job MapperJob, device SDRDevice, handle *mapper
 	// otherwise known analog/digital activity could be impossible to revisit after
 	// the receiver has moved on. IQ remains reserved for unknown/ambiguous signals
 	// and is governed by the independent IQ storage cap.
-	recordForLater := config.AnalysisPolicy == "manual" || config.AnalysisPolicy == "after-job"
-	profile := ScanProfile{ID: "mapper-job-" + job.ID, Name: job.Name, Settings: SurveySettings{NoiseMarginDB: config.NoiseMarginDB, RecordAudio: recordForLater || config.Mode == "decipher" || config.Mode == "adaptive", RecordIQForUnknown: true, TranscribeVoice: config.Transcribe}}
+	profile := mapperSurveyProfile(job)
+	failures := 0
+	var previous CaptureInterval
 	for {
+		if err := r.mapper.recoveryError(); err != nil {
+			return false, sessionID, err
+		}
 		targetIndex := 0
 		for batchIndex, batch := range batches {
-			if !phaseEnds.IsZero() && !time.Now().Before(phaseEnds) {
+			if err := r.mapper.recoveryError(); err != nil {
+				return false, sessionID, err
+			}
+			if !phaseEnds.IsZero() && !r.mapperTime().Before(phaseEnds) {
 				r.mapper.EndJobSession(job.ID, sessionID)
 				return false, 0, nil
 			}
@@ -654,7 +734,7 @@ func (r *Runtime) mapperJobPhase(job MapperJob, device SDRDevice, handle *mapper
 				label = fmt.Sprintf("%d channels in %.1f MHz capture", len(batch.Targets), float64(batch.SampleRate)/1e6)
 			}
 			r.mapper.BeginJobBatch(job.ID, sessionID, batchIndex, len(batches), targetIndex, len(targets), frequencies, label, listenFor)
-			deadline := time.Now().Add(listenFor)
+			deadline := r.mapperTime().Add(listenFor)
 			for {
 				if device.Kind == "Simulator" {
 					wait := batch.Targets[0].Dwell
@@ -674,13 +754,18 @@ func (r *Runtime) mapperJobPhase(job MapperJob, device SDRDevice, handle *mapper
 						identity := r.identifyMapperFrequencyAt(target.FrequencyHz, observationLocation(config))
 						r.mapper.ObserveJob(job.ID, device.ID, config, target.FrequencyHz, active, -46+rand.Float64()*14, -84+rand.Float64()*4, identity.Mode, identity.Protocol, identity.Name, "")
 						if active {
-							r.mapper.SetIdentificationEvidence(target.FrequencyHz, identity.Source, identity.Confidence, identity.Verified, identity.Reason, identity.DistanceMiles)
+							r.mapper.SetIdentificationEvidence(target.FrequencyHz, identity.Source, identity.Confidence, identity.Verified, identity.Reason, identity.DistanceMiles, mapperScopeKey(target.FrequencyHz, config))
 						}
 					}
-				} else if !r.processSurveyBatch(handle.stop, profile, device, batch, &mapperRunContext{JobID: job.ID, SessionID: sessionID, Config: config, Tuning: tuning}) {
-					return true, sessionID, nil
+				} else {
+					run := &mapperRunContext{JobID: job.ID, SessionID: sessionID, Config: config, Tuning: tuning,
+						ConsecutiveFailures: &failures, ReceiverSession: handle.session, PreviousCapture: &previous}
+					if !r.processSurveyBatch(handle.stop, profile, device, batch, run) {
+						return true, sessionID, run.Failure
+					}
+					previous = run.Capture
 				}
-				if listenFor == 0 || !time.Now().Before(deadline) {
+				if listenFor == 0 || !r.mapperTime().Before(deadline) {
 					break
 				}
 			}
@@ -690,21 +775,20 @@ func (r *Runtime) mapperJobPhase(job MapperJob, device SDRDevice, handle *mapper
 	}
 }
 
-func (r *Runtime) finishMapperJob(id string, handle *mapperJobRuntime, sessionID uint64, runError error) {
-	job, _ := r.mapper.Job(id)
+func mapperSurveyProfile(job MapperJob) ScanProfile {
+	config := job.Config
+	recordForLater := config.AnalysisPolicy == "manual" || config.AnalysisPolicy == "after-job"
+	return ScanProfile{ID: "mapper-job-" + job.ID, Name: job.Name, Settings: SurveySettings{NoiseMarginDB: config.NoiseMarginDB,
+		RecordAudio: recordForLater || config.Mode == "decipher" || config.Mode == "adaptive", RecordIQForUnknown: true, TranscribeVoice: config.Transcribe}}
+}
+
+func (r *Runtime) finishMapperJob(id string, sessionID uint64, runError error) {
+	r.mapper.persistRecords()
 	if sessionID != 0 {
 		r.mapper.EndJobSession(id, sessionID)
 	}
 	if runError != nil {
 		r.mapper.SetJobError(id, runError.Error())
-	}
-	r.mu.Lock()
-	if current, ok := r.mapperJobs[id]; ok && current == handle {
-		delete(r.mapperJobs, id)
-	}
-	r.mu.Unlock()
-	if runError == nil && job.Config.AnalysisPolicy == "after-job" {
-		_, _ = r.StartDeferredAnalysis(id, 0)
 	}
 }
 
@@ -730,8 +814,7 @@ func (r *Runtime) processSurveyTarget(stop <-chan struct{}, profile ScanProfile,
 func (r *Runtime) processSurveyBatch(stop <-chan struct{}, profile ScanProfile, device SDRDevice, batch surveyTargetBatch, mapperRun *mapperRunContext) bool {
 	spec, ok := mapperBatchCaptureSpec(device, batch)
 	if !ok {
-		r.setRuntimeError("Mapper channels do not fit inside the selected receiver bandwidth")
-		return true
+		return r.captureFailure(mapperRun, errors.New("Mapper channels do not fit inside the selected receiver bandwidth"))
 	}
 	if mapperRun != nil && mapperRun.Tuning != nil {
 		spec = mapperRun.Tuning.apply(spec)
@@ -744,40 +827,67 @@ func (r *Runtime) processSurveyBatch(stop <-chan struct{}, profile ScanProfile, 
 			duration = target.Dwell
 		}
 	}
-	requestedAt := time.Now().UTC()
-	data, format, err := captureWindow(device, spec, duration, stop)
-	receivedAt := time.Now().UTC()
+	clock := time.Now
+	if mapperRun != nil {
+		clock = r.mapperTime
+	}
+	batchStart := clock()
+	capture := captureWindow
+	if r.mapperCapture != nil {
+		capture = r.mapperCapture
+	}
+	data, format, err := capture(device, spec, duration, stop)
+	receivedAt := clock()
+	stopped := surveyStopped(stop)
+	if mapperRun != nil {
+		mapperRun.Capture = newMapperCapture(mapperRun, device, spec, batch, batchStart, receivedAt)
+		mapperRun.Capture.setMapperSamples(format, len(data), spec.SampleRateHz)
+	}
 	if err != nil {
-		select {
-		case <-stop:
-			return false
-		default:
-		}
 		if mapperRun != nil {
-			interval := CaptureInterval{ID: NewID(), JobID: mapperRun.JobID, DeviceID: device.ID, RequestedAt: requestedAt, ReceivedAt: receivedAt, Error: err.Error(), CenterFrequencyHz: spec.CenterFrequencyHz, SampleRateHz: spec.SampleRateHz}
-			for _, target := range batch.Targets {
-				interval.FrequenciesHz = append(interval.FrequenciesHz, target.FrequencyHz)
+			interval := &mapperRun.Capture
+			interval.Error = err.Error()
+			interval.Coverage.Outcome = "failed"
+			if stopped {
+				interval.Coverage.Outcome = "cancelled"
 			}
-			if writeErr := writeCaptureInterval(r.dataDirectory, &interval, spec, format, nil, false, 0); writeErr != nil {
+			if writeErr := r.commitMapperCoverage(mapperRun, spec, max(0, clock().Sub(batchStart))); writeErr != nil {
 				return r.captureFailure(mapperRun, writeErr)
 			}
 		}
+		if stopped {
+			return false
+		}
 		r.setRuntimeError(err.Error())
-		time.Sleep(350 * time.Millisecond)
+		if mapperRun != nil && mapperRun.ConsecutiveFailures != nil {
+			*mapperRun.ConsecutiveFailures++
+			if *mapperRun.ConsecutiveFailures >= 3 {
+				return r.captureFailure(mapperRun, fmt.Errorf("receiver unavailable after three captures: %w", err))
+			}
+		}
+		select {
+		case <-stop:
+			return false
+		case <-time.After(350 * time.Millisecond):
+		}
 		return true
 	}
-	if mapperRun != nil {
-		interval := CaptureInterval{ID: NewID(), JobID: mapperRun.JobID, DeviceID: device.ID, RequestedAt: requestedAt, ReceivedAt: receivedAt,
-			SampleSeconds: float64(len(data)) / float64(2*spec.SampleRateHz), CenterFrequencyHz: spec.CenterFrequencyHz, SampleRateHz: spec.SampleRateHz, SampleBytes: len(data)}
-		for _, target := range batch.Targets {
-			interval.FrequenciesHz = append(interval.FrequenciesHz, target.FrequencyHz)
-		}
-		if err := writeCaptureInterval(r.dataDirectory, &interval, spec, format, data, mapperRun.Config.CapturePolicy == "archive", r.StorageStatus().Policy.IQCapBytes); err != nil {
-			return r.captureFailure(mapperRun, err)
-		}
-		mapperRun.Capture = interval
-	}
 	format = DetectSampleFormat(data, format)
+	if mapperRun != nil {
+		if mapperRun.ConsecutiveFailures != nil && !mapperRun.NativeSchedule {
+			*mapperRun.ConsecutiveFailures = 0
+		}
+		interval := &mapperRun.Capture
+		interval.setMapperSamples(format, len(data), spec.SampleRateHz)
+		if mapperRun.Config.CapturePolicy == "archive" {
+			// Preserve original bytes before IQ correction. This acquisition
+			// record has no evaluated channels. A later record shares its ID.
+			interval.Coverage.Outcome = "acquired"
+			if err := writeCaptureInterval(r.dataDirectory, interval, spec, format, data, true, r.StorageStatus().Policy.IQCapBytes); err != nil {
+				return r.captureFailure(mapperRun, err)
+			}
+		}
+	}
 	// Preserve raw ADC integrity before DC/IQ correction can cosmetically hide
 	// a stuck component from the live telemetry.
 	inputWarning := iqInputWarning(data, format)
@@ -799,36 +909,98 @@ func (r *Runtime) processSurveyBatch(stop <-chan struct{}, profile ScanProfile, 
 	// limit. Demodulation and classification remain per-hit below.
 	definitions := make([]ChannelDefinition, 0, len(batch.Targets))
 	for index, target := range batch.Targets {
-		bandwidth := target.BandwidthHz
-		if bandwidth <= 0 {
-			bandwidth = 12_500
-		}
-		maximumBandwidth := float64(spec.SampleRateHz) / 4
-		if bandwidth > maximumBandwidth {
-			bandwidth = maximumBandwidth
-		}
+		bandwidth := surveyDetectorBandwidth(target, spec.SampleRateHz)
 		definitions = append(definitions, ChannelDefinition{ID: fmt.Sprintf("mapper-%d", index), FrequencyHz: target.FrequencyHz, BandwidthHz: bandwidth})
 	}
 	levels, spectrumErr := MeasureChannelSpectrum(data, format, spec.SampleRateHz, float64(spec.CenterFrequencyHz), definitions)
+	keepRunning := true
+	if mapperRun != nil && inputWarning != "" {
+		spectrumErr = errors.New(inputWarning)
+	}
 	if spectrumErr != nil {
 		r.setRuntimeError(spectrumErr.Error())
-		return true
+		if mapperRun != nil {
+			mapperRun.Capture.Error = spectrumErr.Error()
+		}
+	} else {
+		var quiet []MapperObservation
+		if mapperRun != nil && r.mapper != nil {
+			quiet = make([]MapperObservation, 0, min(len(batch.Targets), mapperQuietWriteLimit))
+		}
+		flushQuiet := func() bool {
+			saved := r.saveMapperQuietChecks(mapperRun, quiet)
+			quiet = quiet[:0]
+			return saved
+		}
+		for index, target := range batch.Targets {
+			if surveyStopped(stop) {
+				keepRunning = false
+				break
+			}
+			level, measured := levels[definitions[index].ID]
+			if peakAdjusted := level.PeakDB - 12; peakAdjusted > level.SignalDB {
+				level.SignalDB = peakAdjusted
+			}
+			if quiet != nil && measured && level.SignalDB-level.NoiseDB < surveyPreliminaryMarginDB {
+				r.clearRuntimeError()
+				r.updateMixerActivity(target.FrequencyHz, 0, false)
+				capture := &mapperRun.Capture
+				quiet = append(quiet, newMapperObservation(mapperRun.JobID, device.ID, mapperRun.Config,
+					target.FrequencyHz, false, level.SignalDB, level.NoiseDB, "", "", "", "", capture,
+					surveyDetectorBandwidth(target, capture.SampleRateHz)))
+				if len(quiet) == cap(quiet) && !flushQuiet() {
+					keepRunning = false
+					break
+				}
+				continue
+			}
+			// Keep the observation order and commit quiet checks before any
+			// per-hit activity can publish evidence or stop the batch.
+			if !flushQuiet() || !r.processSurveyTargetCapture(stop, profile, device, target, mapperRun, spec, data, format, inputWarning, &level, measured) {
+				keepRunning = false
+				break
+			}
+		}
+		// On Stop, retain the successfully measured prefix and only report
+		// those channels as evaluated.
+		if !flushQuiet() {
+			keepRunning = false
+		}
 	}
-	for index, target := range batch.Targets {
-		select {
-		case <-stop:
-			return false
+	if mapperRun != nil {
+		interval := &mapperRun.Capture
+		switch len(interval.Coverage.Channels) {
+		case len(batch.Targets):
+			interval.Coverage.Outcome = "evaluated"
+		case 0:
+			interval.Coverage.Outcome = "failed"
+			if surveyStopped(stop) {
+				interval.Coverage.Outcome = "cancelled"
+			}
 		default:
+			interval.Coverage.Outcome = "partly_evaluated"
 		}
-		level, measured := levels[fmt.Sprintf("mapper-%d", index)]
-		if peakAdjusted := level.PeakDB - 12; peakAdjusted > level.SignalDB {
-			level.SignalDB = peakAdjusted
+		if mapperRun.NativeSchedule {
+			// Charge mandatory capture work through its durable checkpoint.
+			if err := r.mapper.syncObservations(); err != nil {
+				return r.captureFailure(mapperRun, err)
+			}
 		}
-		if !r.processSurveyTargetCapture(stop, profile, device, target, mapperRun, spec, data, format, inputWarning, &level, measured) {
-			return false
+		if err := r.commitMapperCoverage(mapperRun, spec, max(0, clock().Sub(batchStart))); err != nil {
+			return r.captureFailure(mapperRun, err)
+		}
+		if mapperRun.NativeSchedule && mapperRun.ConsecutiveFailures != nil && keepRunning {
+			if interval.Coverage.Outcome == "evaluated" {
+				*mapperRun.ConsecutiveFailures = 0
+			} else {
+				*mapperRun.ConsecutiveFailures++
+				if *mapperRun.ConsecutiveFailures >= 3 {
+					return r.captureFailure(mapperRun, errors.New("three consecutive Mapper batches were not fully evaluated"))
+				}
+			}
 		}
 	}
-	return true
+	return keepRunning
 }
 
 func applySurveyProfileControls(spec CaptureSpec, settings SurveySettings) CaptureSpec {
@@ -840,6 +1012,7 @@ func applySurveyProfileControls(spec CaptureSpec, settings SurveySettings) Captu
 	}
 	if settings.VGAGainDB != nil {
 		spec.VGAGainDB = *settings.VGAGainDB
+		spec.IndependentGains = true
 	}
 	if settings.AmpEnabled != nil {
 		spec.AmpEnabled = *settings.AmpEnabled
@@ -867,13 +1040,14 @@ func (r *Runtime) processSurveyTargetCapture(stop <-chan struct{}, profile ScanP
 	// adaptive noise margin are applied after classification below; using the
 	// final threshold here would discard weak signals before Auto could examine
 	// them.
-	preliminaryMargin := 3.0
 	preliminarySNR := level.SignalDB - level.NoiseDB
-	if !measured || preliminarySNR < preliminaryMargin {
+	if !measured || preliminarySNR < surveyPreliminaryMarginDB {
 		r.clearRuntimeError()
 		r.updateMixerActivity(target.FrequencyHz, 0, false)
-		if mapperRun != nil && r.mapper != nil {
-			r.mapper.ObserveJob(mapperRun.JobID, device.ID, mapperRun.Config, target.FrequencyHz, false, level.SignalDB, level.NoiseDB, "", "", "", "")
+		if measured && mapperRun != nil && r.mapper != nil {
+			if !r.observeSurveyChannel(mapperRun, device, target, false, level, "", "", "") {
+				return r.captureFailure(mapperRun, r.mapper.recoveryError())
+			}
 		}
 		return true
 	}
@@ -885,8 +1059,10 @@ func (r *Runtime) processSurveyTargetCapture(stop <-chan struct{}, profile ScanP
 		analysis = applyRFClassifier(TransmissionEvent{FrequencyHz: target.FrequencyHz, BandwidthHz: target.BandwidthHz, SignalDBFS: level.SignalDB, NoiseDBFS: level.NoiseDB, Modulation: analysis.Modulation, Analysis: &analysis}, analysis, r.rfClassifier)
 		r.mu.RUnlock()
 	}
-	if mapperRun != nil && target.Decoder == nil && analysis.Modulation == "DIGITAL" {
-		target.Decoder = ptr("dsd-fme")
+	if mapperRun != nil {
+		mapperRun.Identification = r.identifyMapperFrequencyAt(target.FrequencyHz, observationLocation(mapperRun.Config))
+		assignedDecoder := cmp.Or(mapperRun.Config.PreferredDecoder, stringValue(target.Decoder), mapperRun.Identification.Decoder)
+		target.Decoder = optionalString(mapperDecoderRequest(target.FrequencyHz, assignedDecoder, &analysis))
 	}
 	demodulationMode := demodulationModeForDecoder(target.Mode, stringValue(target.Decoder))
 	if strings.EqualFold(demodulationMode, "auto") || strings.TrimSpace(demodulationMode) == "" {
@@ -920,7 +1096,7 @@ func (r *Runtime) processSurveyTargetCapture(stop <-chan struct{}, profile ScanP
 	active := measured && snr >= margin
 	telemetry := ReceiverTelemetry{DeviceID: device.ID, HardwareCenterHz: float64(spec.CenterFrequencyHz), ListenFrequencyHz: target.FrequencyHz,
 		SampleRateHz: spec.SampleRateHz, SignalDBFS: level.SignalDB, NoiseDBFS: level.NoiseDB, PeakDBFS: level.PeakDB,
-		ClippedPercent: clippedIQPercent(data, format), InputWarning: inputWarning, SignalDetected: active, SquelchOpen: active, GainDB: spec.GainDB, LNAGainDB: spec.LNAGainDB, VGAGainDB: spec.VGAGainDB, AmpEnabled: spec.AmpEnabled}
+		ClippedPercent: clippedIQPercent(data, format), InputWarning: inputWarning, SignalDetected: active, SquelchOpen: active, AutoGain: spec.AutoGain, GainDB: spec.GainDB, LNAGainDB: spec.LNAGainDB, VGAGainDB: spec.VGAGainDB, AmpEnabled: spec.AmpEnabled}
 	telemetry.Overloaded = telemetry.ClippedPercent >= .5
 	r.updateReceiverTelemetry(telemetry, &analysis)
 	if !active {
@@ -936,8 +1112,10 @@ func (r *Runtime) processSurveyTargetCapture(stop <-chan struct{}, profile ScanP
 			}
 			r.audioHub.Publish(AudioFrame{ChannelID: channelID, SampleRate: result.AudioRateHz, Samples: result.Audio})
 		}
-		if mapperRun != nil && r.mapper != nil {
-			r.mapper.ObserveJob(mapperRun.JobID, device.ID, mapperRun.Config, target.FrequencyHz, false, level.SignalDB, level.NoiseDB, "", "", "", "")
+		if measured && mapperRun != nil && r.mapper != nil {
+			if !r.observeSurveyChannel(mapperRun, device, target, false, level, "", "", "") {
+				return r.captureFailure(mapperRun, r.mapper.recoveryError())
+			}
 		}
 		return true
 	}
@@ -954,7 +1132,7 @@ func (r *Runtime) processSurveyTargetCapture(stop <-chan struct{}, profile ScanP
 	identificationSource := ""
 	candidate, hasCandidate := decoderCandidate(target.FrequencyHz, stringValue(target.Decoder))
 	if mapperRun != nil {
-		identity := r.identifyMapperFrequencyAt(target.FrequencyHz, observationLocation(mapperRun.Config))
+		identity := mapperRun.Identification
 		if identity.Name != "" {
 			label = identity.Name
 		}
@@ -966,15 +1144,16 @@ func (r *Runtime) processSurveyTargetCapture(stop <-chan struct{}, profile ScanP
 		}
 		confidence = math.Max(confidence, identity.Confidence)
 		identificationSource = identity.Source
-		mapperRun.Identification = identity
 	}
 	if hasCandidate {
-		protocol = &candidate.Protocol
-		if label == "" || label == target.Label {
-			label = candidate.Label
-		}
-		if mode == "" || mode == "AUTO" || mode == "NFM" {
-			mode = candidate.Mode
+		if mapperRun == nil || !mapperRun.Identification.Verified || mapperRun.Identification.Protocol == "" {
+			protocol = &candidate.Protocol
+			if label == "" || label == target.Label {
+				label = candidate.Label
+			}
+			if mode == "" || mode == "AUTO" || mode == "NFM" {
+				mode = candidate.Mode
+			}
 		}
 		if identificationSource == "" {
 			identificationSource = "Decoder target · " + candidate.DecoderID
@@ -985,12 +1164,14 @@ func (r *Runtime) processSurveyTargetCapture(stop <-chan struct{}, profile ScanP
 		if protocol != nil {
 			protocolName = *protocol
 		}
-		r.mapper.ObserveJob(mapperRun.JobID, device.ID, mapperRun.Config, target.FrequencyHz, true, level.SignalDB, level.NoiseDB, mode, protocolName, label, "")
+		if !r.observeSurveyChannel(mapperRun, device, target, true, level, mode, protocolName, label) {
+			return r.captureFailure(mapperRun, r.mapper.recoveryError())
+		}
 		identity := mapperRun.Identification
-		r.mapper.SetIdentificationEvidence(target.FrequencyHz, identificationSource, confidence, identity.Verified, identity.Reason, identity.DistanceMiles)
-		r.mapper.SetSignalIntelligence(target.FrequencyHz, analysis)
+		r.mapper.SetIdentificationEvidence(target.FrequencyHz, identificationSource, confidence, identity.Verified, identity.Reason, identity.DistanceMiles, mapperScopeKey(target.FrequencyHz, mapperRun.Config))
+		r.mapper.SetSignalIntelligence(target.FrequencyHz, analysis, mapperScopeKey(target.FrequencyHz, mapperRun.Config))
 		if hasCandidate {
-			r.mapper.SetDecoderEvidence(target.FrequencyHz, candidate.DecoderID, "candidate", candidate.Reason, r.decoderReady(candidate.DecoderID))
+			r.mapper.SetDecoderEvidence(target.FrequencyHz, candidate.DecoderID, "candidate", candidate.Reason, r.decoderReady(candidate.DecoderID), mapperScopeKey(target.FrequencyHz, mapperRun.Config))
 		}
 	}
 	mixerLevel := clamp((snr-margin)/24+.1, .08, 1)
@@ -998,21 +1179,25 @@ func (r *Runtime) processSurveyTargetCapture(stop <-chan struct{}, profile ScanP
 	if channelID := r.mixerChannelID(target.FrequencyHz); channelID != "" && r.audioHub != nil {
 		r.audioHub.Publish(AudioFrame{ChannelID: channelID, SampleRate: result.AudioRateHz, Samples: result.Audio})
 	}
-	event := TransmissionEvent{ID: NewID(), StartedAt: time.Now().Add(-time.Duration(float64(len(data)) / float64(2*rate) * float64(time.Second))), DurationSeconds: float64(len(data)) / float64(2*rate),
+	event := TransmissionEvent{ID: NewID(), StartedAt: time.Now().Add(-time.Duration(sampleBufferSeconds(format, len(data), rate) * float64(time.Second))), DurationSeconds: sampleBufferSeconds(format, len(data), rate),
 		FrequencyHz: target.FrequencyHz, BandwidthHz: target.BandwidthHz, SignalDBFS: level.SignalDB,
 		NoiseDBFS: level.NoiseDB, Modulation: mode, ProtocolName: protocol, Label: &label,
 		DeviceID: device.ID, Confidence: math.Max(confidence, analysis.Confidence), Analysis: &analysis}
 	if mapperRun != nil {
+		event.MapperRecordKey = mapperScopeKey(event.FrequencyHz, mapperRun.Config)
 		event.MapperJobID = mapperRun.JobID
 		event.CaptureID = mapperRun.Capture.ID
 		event.CapturePolicy = mapperRun.Config.CapturePolicy
 		if !mapperRun.Capture.ReceivedAt.IsZero() {
-			event.StartedAt = mapperRun.Capture.ReceivedAt.Add(-time.Duration(event.DurationSeconds * float64(time.Second)))
+			event.StartedAt = mapperRun.Capture.ReceivedAt
+			if mapperRun.Capture.Coverage != nil {
+				event.CaptureTiming = mapperRun.Capture.Coverage.Timing
+			}
 		}
-		event.RequestedDecoder = mapperRun.Config.PreferredDecoder
+		event.RequestedDecoder = stringValue(target.Decoder)
 		event.AnalysisPolicy = firstNonEmpty(mapperRun.Config.AnalysisPolicy, "live")
 		event.IQRetentionPolicy = firstNonEmpty(mapperRun.Config.RejectedIQPolicy, "quarantine")
-		if event.AnalysisPolicy != "live" {
+		if event.AnalysisPolicy != "live" || mapperRun.Config.Mode == "adaptive" {
 			event.AnalysisStatus = "pending"
 		}
 	}
@@ -1043,7 +1228,11 @@ func (r *Runtime) processSurveyTargetCapture(stop <-chan struct{}, profile ScanP
 			maximumBytes = len(data)
 		}
 		originalRate, originalBytes := spec.SampleRateHz, maximumBytes
-		compacted, compactedSpec, compactedFormat := compactIQEvidence(data[:maximumBytes], format, spec, target.FrequencyHz, target.BandwidthHz)
+		evidenceBandwidth := target.BandwidthHz
+		if hasCandidate && decoderNeedsIQ(candidate.DecoderID) {
+			evidenceBandwidth = decoderBandwidthHz(candidate.DecoderID, evidenceBandwidth)
+		}
+		compacted, compactedSpec, compactedFormat := compactIQEvidence(data[:maximumBytes], format, spec, target.FrequencyHz, evidenceBandwidth)
 		evidenceSpec = compactedSpec
 		if path, writeErr := writeIQEvidence(r.dataDirectory, target.FrequencyHz, compactedSpec, compactedFormat, compacted); writeErr == nil {
 			event.IQPath = &path
@@ -1054,12 +1243,24 @@ func (r *Runtime) processSurveyTargetCapture(stop <-chan struct{}, profile ScanP
 			return r.captureFailure(mapperRun, fmt.Errorf("IQ write: %w", writeErr))
 		}
 	}
+	deferAnalysis := mapperRun != nil && mapperRun.Config.AnalysisPolicy != "" && mapperRun.Config.AnalysisPolicy != "live"
+	event.TranscriptionRequested = !deferAnalysis && !(mapperRun != nil && mapperRun.Config.Mode == "adaptive") && profile.Settings.TranscribeVoice && event.AudioPath != nil
+	liveAdaptive := !deferAnalysis && mapperRun != nil && mapperRun.Config.Mode == "adaptive" && event.IQPath != nil
+	admitted := liveAdaptive && r.analysisWork.claim(event, "live")
+	if admitted {
+		event.AnalysisStatus = "running"
+	}
 	if err := r.Events.Append(event); err != nil {
+		if admitted {
+			r.analysisWork.finishLive(event.ID, "failed", "event storage: "+err.Error())
+			r.releaseAnalysis(event.ID)
+		}
 		return r.captureFailure(mapperRun, err)
 	}
-	deferAnalysis := mapperRun != nil && mapperRun.Config.AnalysisPolicy != "" && mapperRun.Config.AnalysisPolicy != "live"
-	if !deferAnalysis && mapperRun != nil && mapperRun.Config.Mode == "adaptive" && event.IQPath != nil {
-		go r.deepAnalyzeMapperEvent(stop, event, candidate, hasCandidate && r.decoderReady(candidate.DecoderID), result.Audio, result.AudioRateHz, evidenceSpec, profile.Settings.TranscribeVoice)
+	if liveAdaptive {
+		if admitted {
+			go r.deepAnalyzeMapperEvent(stop, event, candidate, hasCandidate && r.decoderReady(candidate.DecoderID), result.Audio, result.AudioRateHz, evidenceSpec, profile.Settings.TranscribeVoice)
+		}
 	} else if !deferAnalysis && hasCandidate && r.decoderReady(candidate.DecoderID) {
 		decoderIQPath := stringValue(event.IQPath)
 		decoderIQCleanup := func() {}
@@ -1091,46 +1292,124 @@ func (r *Runtime) deepAnalyzeMapperEvent(stop <-chan struct{}, event Transmissio
 		case <-ctx.Done():
 		}
 	}()
+	defer r.releaseAnalysis(event.ID)
+	outcome, note, modelTarget := "", "", ""
+	defer func() {
+		if outcome == "success" {
+			r.analysisWork.stage(event.ID, "model suggestion saved", modelTarget)
+		}
+		r.analysisWork.finishLive(event.ID, outcome, note)
+	}()
+	stage := func(stage, target string) { r.analysisWork.stage(event.ID, stage, target) }
+	fail := func(err error) {
+		state := "error"
+		outcome, note = "failed", err.Error()
+		var deferred deferredModelError
+		switch {
+		case errors.As(err, &deferred):
+			state, outcome = waitingForModel, "deferred"
+		case ctx.Err() != nil:
+			state, outcome = "pending", "canceled"
+		default:
+			r.setRuntimeError("IQ evidence analysis: " + note)
+		}
+		if commitErr := r.Events.UpdateAnalysisStatus(event.ID, state, note); commitErr != nil {
+			outcome, note = "failed", "analysis storage: "+commitErr.Error()
+			r.setRuntimeError(note)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		fail(err)
+		return
+	}
 	if decode {
-		messages, _ := runCandidateDecoder(ctx, candidate.DecoderID, audio, audioRate, stringValue(event.IQPath), event.FrequencyHz, spec)
+		stage("decoding", "station")
+		messages, err := runCandidateDecoder(ctx, candidate.DecoderID, audio, audioRate, stringValue(event.IQPath), event.FrequencyHz, spec)
 		if len(messages) > 0 {
-			_ = r.Events.UpdateDecoderMessages(event.ID, messages)
+			if err = r.Events.UpdateDecoderMessages(event.ID, messages); err != nil {
+				fail(err)
+				return
+			}
 			if r.mapper != nil {
-				r.mapper.SetDecodedMessages(event.FrequencyHz, candidate.DecoderID, messages)
+				r.mapper.SetDecodedMessages(event.FrequencyHz, candidate.DecoderID, messages, event.MapperRecordKey)
 			}
+		} else if err != nil {
+			fail(err)
+			return
 		}
 	}
-	if transcribe && event.AudioPath != nil && ctx.Err() == nil {
-		if transcript, err := r.transcriber.Transcribe(ctx, *event.AudioPath); err == nil && strings.TrimSpace(transcript) != "" {
-			_ = r.Events.UpdateTranscript(event.ID, transcript)
+	if transcribe && event.AudioPath != nil && r.transcriber != nil {
+		stage("transcribing", "station")
+		text, err := r.transcriber.Transcribe(ctx, *event.AudioPath)
+		if err != nil {
+			fail(err)
+			return
+		}
+		if text != "" {
+			if err = r.Events.UpdateTranscript(event.ID, text); err != nil {
+				fail(err)
+				return
+			}
 			if r.mapper != nil {
-				r.mapper.SetTranscript(event.FrequencyHz, transcript)
+				r.mapper.SetTranscript(event.FrequencyHz, text, event.MapperRecordKey)
 			}
 		}
 	}
-	if ctx.Err() == nil && r.localAI != nil {
-		if current, ok := r.Events.Get(event.ID); ok {
-			if analysis, err := r.localAI.Analyze(ctx, current); err == nil {
-				_ = r.Events.UpdateAnalysis(event.ID, analysis)
-				if r.mapper != nil {
-					r.mapper.SetSignalIntelligence(event.FrequencyHz, analysis)
-				}
-			}
+	var config LocalAIConfig
+	if r.localAI != nil {
+		r.localAI.mu.RLock()
+		config = normalizeLocalAIConfig(r.localAI.config)
+		r.localAI.mu.RUnlock()
+	}
+	if err := ctx.Err(); err != nil {
+		fail(err)
+		return
+	}
+	if config.Enabled {
+		current, ok := r.Events.Get(event.ID)
+		if !ok {
+			fail(ErrNotFound)
+			return
 		}
-	}
-	if ctx.Err() != nil {
+		suggestion, err := r.localAI.analyzeRouted(ctx, current, config, stage, func(e TransmissionEvent) error {
+			if r.deepQueue == nil {
+				return errors.New("home analysis queue is unavailable")
+			}
+			_, _, err := r.deepQueue.enqueue(e, true)
+			return err
+		})
+		if err != nil {
+			fail(err)
+			return
+		}
+		if err := ctx.Err(); err != nil {
+			fail(err)
+			return
+		}
+		modelTarget = "local"
+		if strings.HasPrefix(suggestion.Engine, "GP-SDR home model · ") {
+			modelTarget = "home"
+		}
+		stage("committing model suggestion", modelTarget)
+		at := time.Now().UTC()
+		if _, err := r.Events.updateModelSuggestion(event.ID, suggestion, at, true); err != nil {
+			fail(err)
+			return
+		}
+		if r.mapper != nil {
+			r.mapper.setModelSuggestion(event.FrequencyHz, suggestion, at, event.MapperRecordKey)
+		}
+		outcome = "success"
+	} else if err := r.Events.UpdateAnalysisStatus(event.ID, "complete", ""); err != nil {
+		fail(err)
 		return
 	}
-	updated, ok := r.Events.Get(event.ID)
-	if !ok || updated.IQPath == nil {
-		return
+	stage("finalizing evidence", "station")
+	if err := r.finalizeDeferredEvidence(event); err != nil {
+		// Once the suggestion is durable, report a retention failure separately
+		// and preserve its input for reconciliation.
+		r.setRuntimeError("Live analysis retention: " + err.Error())
 	}
-	newPath, _, err := finalizeIQEvidence(*updated.IQPath, updated)
-	if err != nil {
-		r.setRuntimeError("IQ evidence analysis: " + err.Error())
-		return
-	}
-	_ = r.Events.UpdateIQPath(event.ID, newPath)
 }
 
 func (r *Runtime) decodeEvent(stop <-chan struct{}, event TransmissionEvent, decoderID string, audio []int16, audioRate int, spec CaptureSpec, suppliedIQPath string) {
@@ -1149,7 +1428,7 @@ func (r *Runtime) decodeEvent(stop <-chan struct{}, event TransmissionEvent, dec
 	}
 	var messages []DecoderMessage
 	if canonicalDecoderID(decoderID) == "dsd-fme" {
-		hint := firstNonEmpty(digitalVoiceProtocol(event.Modulation), digitalVoiceProtocol(stringValue(event.ProtocolName)), decoderID)
+		hint := digitalVoiceDecoderHint(decoderID, event.Modulation, stringValue(event.ProtocolName))
 		decoded, _ := runDSDFME(decoderContext, hint, audio, audioRate)
 		messages = decoded.Messages
 		if len(decoded.Audio) > 0 && decoded.SampleRate > 0 && r.audioHub != nil {
@@ -1167,9 +1446,12 @@ func (r *Runtime) decodeEvent(stop <-chan struct{}, event TransmissionEvent, dec
 	if len(messages) == 0 {
 		return
 	}
-	_ = r.Events.UpdateDecoderMessages(event.ID, messages)
+	if err := r.Events.UpdateDecoderMessages(event.ID, messages); err != nil {
+		r.setRuntimeError("Decoder result storage: " + err.Error())
+		return
+	}
 	if r.mapper != nil {
-		r.mapper.SetDecodedMessages(event.FrequencyHz, decoderID, messages)
+		r.mapper.SetDecodedMessages(event.FrequencyHz, decoderID, messages, event.MapperRecordKey)
 	}
 	r.analyzeEventWithLocalAI(decoderContext, event.ID, event.FrequencyHz)
 }
@@ -1178,6 +1460,10 @@ func (r *Runtime) analyzeEventWithLocalAI(ctx context.Context, eventID string, f
 	if r.localAI == nil {
 		return
 	}
+	if !r.analysisWork.claim(TransmissionEvent{ID: eventID}, "decoder") {
+		return
+	}
+	defer r.releaseAnalysis(eventID)
 	event, ok := r.Events.Get(eventID)
 	if !ok {
 		return
@@ -1187,20 +1473,25 @@ func (r *Runtime) analyzeEventWithLocalAI(ctx context.Context, eventID string, f
 		r.localAI.mu.RLock()
 		remoteEnabled := r.localAI.config.RemoteEnabled
 		r.localAI.mu.RUnlock()
-		if remoteEnabled && r.deepQueue != nil {
+		if ctx.Err() == nil && remoteEnabled && r.deepQueue != nil {
 			if _, _, queueErr := r.deepQueue.Enqueue(event); queueErr == nil {
 				go r.ProcessDeepAnalysis(context.Background(), 1)
 			}
 		}
 		return
 	}
-	_ = r.Events.UpdateAnalysis(eventID, analysis)
+	at := time.Now().UTC()
+	if _, err := r.Events.updateModelSuggestion(eventID, analysis, at, false); err != nil {
+		r.setRuntimeError("Analysis result storage: " + err.Error())
+		return
+	}
 	if r.mapper != nil {
-		r.mapper.SetSignalIntelligence(frequencyHz, analysis)
+		r.mapper.setModelSuggestion(frequencyHz, analysis, at, event.MapperRecordKey)
 	}
 }
 
 type mapperIdentification struct {
+	Decoder       string
 	Name          string
 	Mode          string
 	Protocol      string
@@ -1217,7 +1508,14 @@ func (r *Runtime) identifyMapperFrequency(frequencyHz float64) (name, mode, prot
 }
 
 func (r *Runtime) identifyMapperFrequencyAt(frequencyHz float64, location *ObservationLocation) mapperIdentification {
-	for _, profile := range r.Profiles.All() {
+	profiles := r.Profiles.All()
+	// Qualified references outrank ordinary saved profiles at the same frequency.
+	sort.SliceStable(profiles, func(i, j int) bool {
+		iVerified, _, _, _ := radioReferenceProfileEligibility(profiles[i], location)
+		jVerified, _, _, _ := radioReferenceProfileEligibility(profiles[j], location)
+		return iVerified && !jVerified
+	})
+	for _, profile := range profiles {
 		if profile.ID == "mapper-session" {
 			continue
 		}
@@ -1238,14 +1536,17 @@ func (r *Runtime) identifyMapperFrequencyAt(frequencyHz float64, location *Obser
 			}
 			channelMode := strings.ToUpper(channel.Mode)
 			channelProtocol := ""
-			if channel.Decoder != nil {
-				channelProtocol = *channel.Decoder
+			if assigned := strings.TrimSpace(stringValue(channel.Decoder)); assigned != "" {
+				channelProtocol = assigned
 				if candidate, ok := decoderCandidate(frequencyHz, channelProtocol); ok {
 					source := profileSource
-					if !verified {
+					protocol := candidate.Protocol
+					if verified {
+						protocol = strings.TrimSuffix(protocol, " candidate")
+					} else {
 						source = "Decoder target · " + candidate.DecoderID
 					}
-					return mapperIdentification{Name: firstNonEmpty(channel.Name, candidate.Label), Mode: candidate.Mode, Protocol: candidate.Protocol,
+					return mapperIdentification{Name: firstNonEmpty(channel.Name, candidate.Label), Mode: candidate.Mode, Protocol: protocol, Decoder: candidate.DecoderID,
 						Confidence: map[bool]float64{true: .98, false: .64}[verified], Source: source, Verified: verified, Reason: reason, DistanceMiles: distance}
 				}
 			}
@@ -1256,13 +1557,27 @@ func (r *Runtime) identifyMapperFrequencyAt(frequencyHz float64, location *Obser
 					channelProtocol = "Analog FM"
 				}
 			}
-			return mapperIdentification{Name: channel.Name, Mode: channelMode, Protocol: channelProtocol, Confidence: .98,
+			decoder := ""
+			if verified && digitalVoiceProtocol(channelMode) != "Digital voice" {
+				decoder = decoderForMode(channelMode)
+				if protocol := digitalVoiceProtocol(channelMode); protocol != "" {
+					channelProtocol = protocol
+					decoder = strings.ToLower(channelMode)
+				} else if decoder != "" {
+					channelProtocol = strings.TrimSuffix(candidateForDecoder(decoder, frequencyHz/1e6, true).Protocol, " candidate")
+				}
+			}
+			return mapperIdentification{Name: channel.Name, Mode: channelMode, Protocol: channelProtocol, Decoder: decoder, Confidence: .98,
 				Source: profileSource, Verified: verified, Reason: reason, DistanceMiles: distance}
 		}
 		for _, system := range profile.P25Systems {
 			for _, controlFrequency := range system.ControlChannelsHz {
 				if math.Abs(controlFrequency-frequencyHz) <= 1 {
-					return mapperIdentification{Name: system.Name, Mode: "DIGITAL", Protocol: "P25 trunked control", Confidence: .99,
+					decoder := ""
+					if verified {
+						decoder = "p25"
+					}
+					return mapperIdentification{Name: system.Name, Mode: "DIGITAL", Protocol: "P25 trunked control", Decoder: decoder, Confidence: .99,
 						Source: profileSource, Verified: verified, Reason: reason, DistanceMiles: distance}
 				}
 			}
@@ -1340,8 +1655,11 @@ func stringValue(value *string) string {
 	return *value
 }
 
-func (r *Runtime) decoderReady(id string) bool {
-	id = canonicalDecoderID(id)
+func (r *Runtime) decoderReady(requested string) bool {
+	id := canonicalDecoderID(requested)
+	if id == "multimon-ng" && len(multimonModes(requested)) == 0 {
+		return false
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	for _, decoder := range r.decoders {
@@ -1363,32 +1681,13 @@ func (r *Runtime) mixerChannelID(frequencyHz float64) string {
 	return ""
 }
 
+// Queue survives receiver Stop; saved intent lets startup recover enqueue failures.
 func (r *Runtime) transcribeEvent(stop <-chan struct{}, eventID string, frequencyHz float64, wavPath string) {
-	transcriptionContext, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
-		select {
-		case <-stop:
-			cancel()
-		case <-transcriptionContext.Done():
-		}
-	}()
-	transcript, err := r.transcriber.Transcribe(transcriptionContext, wavPath)
-	if err != nil {
-		r.setRuntimeError("Transcription: " + err.Error())
+	if r.analogTranscription == nil {
 		return
 	}
-	if transcript != "" {
-		callsigns := ExtractCallsigns(transcript)
-		_ = r.Events.UpdateTranscript(eventID, transcript)
-		if r.mapper != nil {
-			r.mapper.SetTranscript(frequencyHz, transcript)
-			if len(callsigns) > 0 {
-				r.mapper.SetSignalIntelligence(frequencyHz, SignalIntelligence{Engine: "whisper.cpp + GP-SDR callsign parser", Callsigns: callsigns,
-					Summary: "Local speech transcription produced one or more callsign candidates.", Evidence: []string{"Callsign pattern found in offline transcript"}})
-			}
-		}
-		r.analyzeEventWithLocalAI(transcriptionContext, eventID, frequencyHz)
+	if err := r.analogTranscription.enqueue(eventID, false); err != nil {
+		r.setRuntimeError("Queue transcription: " + err.Error())
 	}
 }
 
@@ -1436,7 +1735,7 @@ func widebandSpec(profile ScanProfile, device SDRDevice) (CaptureSpec, []Channel
 		maximum = math.Max(maximum, channel.FrequencyHz)
 		widest = math.Max(widest, channel.BandwidthHz)
 	}
-	if len(channels) < 2 {
+	if len(channels) == 0 {
 		return CaptureSpec{}, nil, false
 	}
 	required := maximum - minimum + math.Max(widest*2, 50_000)
@@ -1461,6 +1760,9 @@ func widebandSpec(profile ScanProfile, device SDRDevice) (CaptureSpec, []Channel
 			break
 		}
 	}
+	if w := profile.Settings.BandWindow; w != nil {
+		selectedRate = w.AppliedRateHz
+	}
 	if selectedRate == 0 {
 		return CaptureSpec{}, nil, false
 	}
@@ -1468,13 +1770,17 @@ func widebandSpec(profile ScanProfile, device SDRDevice) (CaptureSpec, []Channel
 		selectedRate = profile.Settings.SampleRateHz
 	}
 	center := (minimum + maximum) / 2
+	if w := profile.Settings.BandWindow; w != nil {
+		center = w.CenterHz
+		selectedRate = w.AppliedRateHz
+	}
 	spec := CaptureSpec{CenterFrequencyHz: int64(math.Round(center)), SampleRateHz: selectedRate, GainDB: 20, AutoGain: profile.Settings.AutoGain}
 	if calibration := device.Calibration; calibration != nil {
 		spec.PPMCorrection = calibration.PPMCorrection
 		spec.LNAGainDB, spec.VGAGainDB = calibration.LNAGainDB, calibration.VGAGainDB
 		spec.AmpEnabled = calibration.AmpEnabled
 	}
-	if profile.Settings.GainDB > 0 {
+	if profile.Settings.GainDB > 0 || profile.Settings.BandWindow != nil {
 		spec.GainDB = profile.Settings.GainDB
 	}
 	if profile.Settings.LNAGainDB != nil {
@@ -1482,6 +1788,7 @@ func widebandSpec(profile ScanProfile, device SDRDevice) (CaptureSpec, []Channel
 	}
 	if profile.Settings.VGAGainDB != nil {
 		spec.VGAGainDB = *profile.Settings.VGAGainDB
+		spec.IndependentGains = true
 	}
 	if profile.Settings.AmpEnabled != nil {
 		spec.AmpEnabled = *profile.Settings.AmpEnabled
@@ -1572,7 +1879,10 @@ func (r *Runtime) widebandBankLoop(stop <-chan struct{}, profile ScanProfile, de
 				delete(demodulators, channel.ID)
 				r.updateMixerActivity(channel.FrequencyHz, 0, false)
 				if transmission := active[channel.ID]; transmission != nil {
-					r.finishWidebandTransmission(stop, profile, device, transmission)
+					if !r.finishWidebandTransmission(stop, profile, device, transmission) {
+						delete(active, channel.ID)
+						return
+					}
 					delete(active, channel.ID)
 				}
 				continue
@@ -1605,7 +1915,10 @@ func (r *Runtime) widebandBankLoop(stop <-chan struct{}, profile ScanProfile, de
 				r.audioHub.Publish(AudioFrame{ChannelID: channel.ID, SampleRate: result.AudioRateHz, Samples: result.Audio})
 			}
 			if time.Since(transmission.startedAt) >= 2*time.Minute {
-				r.finishWidebandTransmission(stop, profile, device, transmission)
+				if !r.finishWidebandTransmission(stop, profile, device, transmission) {
+					delete(active, channel.ID)
+					return
+				}
 				delete(active, channel.ID)
 			}
 		}
@@ -1613,7 +1926,7 @@ func (r *Runtime) widebandBankLoop(stop <-chan struct{}, profile ScanProfile, de
 			telemetry := ReceiverTelemetry{DeviceID: device.ID, HardwareCenterHz: float64(spec.CenterFrequencyHz), ListenFrequencyHz: strongestChannel.FrequencyHz,
 				SampleRateHz: spec.SampleRateHz, SignalDBFS: strongest.SignalDB, NoiseDBFS: strongest.NoiseDB, PeakDBFS: strongest.PeakDB,
 				ClippedPercent: clipped, Overloaded: clipped >= .5, InputWarning: inputWarning, SignalDetected: anyActive, SquelchOpen: anyActive,
-				GainDB: spec.GainDB, LNAGainDB: spec.LNAGainDB, VGAGainDB: spec.VGAGainDB, AmpEnabled: spec.AmpEnabled}
+				AutoGain: spec.AutoGain, GainDB: spec.GainDB, LNAGainDB: spec.LNAGainDB, VGAGainDB: spec.VGAGainDB, AmpEnabled: spec.AmpEnabled}
 			r.updateReceiverTelemetry(telemetry, nil)
 		}
 		r.clearRuntimeError()
@@ -1622,28 +1935,11 @@ func (r *Runtime) widebandBankLoop(stop <-chan struct{}, profile ScanProfile, de
 
 func (r *Runtime) tunerLoop(stop <-chan struct{}, profile ScanProfile, device SDRDevice, request TunerRequest, updates <-chan TunerRequest) {
 	demodulator := &streamingDemodulator{}
-	rate := request.SampleRateHz
-	if rate == 0 {
-		rate = liveSampleRate(device, surveyTarget{Mode: request.Mode})
-		rate = automaticTunerSampleRate(device, request, rate)
-	}
-	if device.Kind == "HackRF" && rate < minimumHackRFSampleRate {
-		rate = minimumHackRFSampleRate
-	}
-	if device.Kind == "RTL-SDR" && !strings.HasPrefix(device.Driver, "SoapySDR:") && (rate < 225_000 || rate > 3_200_000) {
-		rate = 1_000_000
-	}
-	centerFrequency := request.HardwareCenterHz
-	if centerFrequency <= 0 {
-		centerFrequency = request.FrequencyHz + surveyTuningOffset(rate, surveyTarget{FrequencyHz: request.FrequencyHz, BandwidthHz: request.BandwidthHz, Mode: request.Mode})
-	}
-	if math.Abs(request.FrequencyHz-centerFrequency)+request.BandwidthHz/2 > float64(rate)*.44 {
-		r.setRuntimeError(fmt.Sprintf("Listen VFO %.6f MHz is outside the usable passband around hardware center %.6f MHz.", request.FrequencyHz/1e6, centerFrequency/1e6))
+	spec, err := tunerCaptureSpec(device, request)
+	if err != nil {
+		r.setRuntimeError(err.Error())
 		return
 	}
-	spec := CaptureSpec{CenterFrequencyHz: int64(math.Round(centerFrequency)), SampleRateHz: rate, GainDB: request.GainDB,
-		PPMCorrection: request.PPMCorrection, LNAGainDB: request.LNAGainDB, VGAGainDB: request.VGAGainDB,
-		AmpEnabled: request.AmpEnabled, AntennaPower: request.AntennaPower, AutoGain: request.AutoGain}
 	stream, err := StartIQStream(device, spec)
 	if err != nil {
 		r.setRuntimeError(err.Error())
@@ -1670,11 +1966,23 @@ func (r *Runtime) tunerLoop(stop <-chan struct{}, profile ScanProfile, device SD
 	decoderAudio := make([]int16, 0, 48_000*3)
 	decoderIQ := make([]byte, 0, 2_400_000*2)
 	decoderBusy := false
+	recorder := &tunerRecording{runtime: r, request: request, device: device, spec: spec}
+	defer func() {
+		if err := recorder.finish(); err != nil {
+			r.setRuntimeError("Tuner recording: " + err.Error())
+		}
+	}()
 	for {
 		select {
 		case <-stop:
 			return
 		case next := <-updates:
+			if err := recorder.finish(); err != nil {
+				r.setRuntimeError("Tuner recording: " + err.Error())
+				return
+			}
+			request.RecordAudio, request.RecordIQ = next.RecordAudio, next.RecordIQ
+			recorder.request = next
 			request.FrequencyHz, request.Mode, request.Decoder, request.BandwidthHz = next.FrequencyHz, next.Mode, next.Decoder, next.BandwidthHz
 			request.SquelchDB, request.MonitorOpen, request.AutoGain = next.SquelchDB, next.MonitorOpen, next.AutoGain
 			request.NoiseReduction = next.NoiseReduction
@@ -1692,7 +2000,20 @@ func (r *Runtime) tunerLoop(stop <-chan struct{}, profile ScanProfile, device SD
 				event := TransmissionEvent{ID: NewID(), StartedAt: time.Now(), DurationSeconds: 2.5, FrequencyHz: request.FrequencyHz,
 					BandwidthHz: request.BandwidthHz, Modulation: strings.ToUpper(request.Mode), ProtocolName: &protocol,
 					Label: &label, DeviceID: device.ID, Confidence: decoded.messages[0].Confidence, DecoderMessages: decoded.messages}
-				_ = r.Events.Append(event)
+				if request.RecordAudio && len(decoded.audio) > 0 && decoded.audioRate > 0 {
+					path := filepath.Join(r.dataDirectory, "Recordings", event.StartedAt.UTC().Format("2006-01-02"), event.ID+"-tuner-decoded.wav")
+					if err := WriteMonoWAV(path, decoded.audio, decoded.audioRate); err != nil {
+						r.setRuntimeError("Tuner recording: " + err.Error())
+						return
+					}
+					event.AudioPath = &path
+					event.DurationSeconds = float64(len(decoded.audio)) / float64(decoded.audioRate)
+				}
+				event.TranscriptionRequested = profile.Settings.TranscribeVoice && event.AudioPath != nil
+				if err := r.Events.Append(event); err != nil {
+					r.setRuntimeError("Tuner event: " + err.Error())
+					return
+				}
 				if r.mapper != nil {
 					decoderID := strings.TrimSpace(request.Decoder)
 					if decoderID == "" {
@@ -1729,6 +2050,10 @@ func (r *Runtime) tunerLoop(stop <-chan struct{}, profile ScanProfile, device SD
 		default:
 		}
 		format := DetectSampleFormat(data, stream.Format)
+		var rawRecording []byte
+		if request.RecordIQ {
+			rawRecording = append([]byte(nil), data...)
+		}
 		// Input integrity must be measured from the original ADC bytes. DC removal
 		// intentionally recentres a pinned path and would otherwise conceal it.
 		inputWarning := iqInputWarning(data, format)
@@ -1768,11 +2093,15 @@ func (r *Runtime) tunerLoop(stop <-chan struct{}, profile ScanProfile, device SD
 		detected := result.SignalDBFS >= noiseFloor+squelch || result.PeakDBFS-result.NoiseDBFS >= squelch+6
 		active := request.MonitorOpen || detected
 		clipped := clippedIQPercent(data, format)
-		telemetry := ReceiverTelemetry{DeviceID: device.ID, HardwareCenterHz: float64(spec.CenterFrequencyHz), ListenFrequencyHz: request.FrequencyHz,
+		telemetry := ReceiverTelemetry{RecordAudio: request.RecordAudio, RecordIQ: request.RecordIQ, DeviceID: device.ID, HardwareCenterHz: float64(spec.CenterFrequencyHz), ListenFrequencyHz: request.FrequencyHz,
 			SampleRateHz: spec.SampleRateHz, SignalDBFS: result.SignalDBFS, NoiseDBFS: noiseFloor, PeakDBFS: result.PeakDBFS,
-			ClippedPercent: clipped, Overloaded: clipped >= .5, InputWarning: inputWarning, SignalDetected: detected, SquelchOpen: active, GainDB: spec.GainDB, LNAGainDB: spec.LNAGainDB, VGAGainDB: spec.VGAGainDB, AmpEnabled: spec.AmpEnabled}
+			ClippedPercent: clipped, Overloaded: clipped >= .5, InputWarning: inputWarning, SignalDetected: detected, SquelchOpen: active, AutoGain: spec.AutoGain, GainDB: spec.GainDB, LNAGainDB: spec.LNAGainDB, VGAGainDB: spec.VGAGainDB, AmpEnabled: spec.AmpEnabled}
 		r.updateReceiverTelemetry(telemetry, &latestAnalysis)
 		if !active {
+			if err := recorder.finish(); err != nil {
+				r.setRuntimeError("Tuner recording: " + err.Error())
+				return
+			}
 			noiseFloor = noiseFloor*.96 + result.SignalDBFS*.04
 			r.updateMixerActivity(request.FrequencyHz, 0, false)
 			continue
@@ -1788,6 +2117,14 @@ func (r *Runtime) tunerLoop(stop <-chan struct{}, profile ScanProfile, device SD
 			if r.audioHub != nil {
 				r.audioHub.Publish(AudioFrame{ChannelID: "quick-tune-channel", SampleRate: result.AudioRateHz, Samples: result.Audio})
 			}
+		}
+		var recordedAudio []int16
+		if decoderID == "" {
+			recordedAudio = result.Audio
+		}
+		if err := recorder.append(rawRecording, format, recordedAudio, result.AudioRateHz); err != nil {
+			r.setRuntimeError("Tuner recording: " + err.Error())
+			return
 		}
 		if decoderID != "" && decoderNeedsIQ(decoderID) {
 			// File-oriented decoders need more than a spectrum frame. Keep exactly
@@ -1988,11 +2325,14 @@ func applyAudioAGC(samples []int16) {
 	}
 }
 
-func (r *Runtime) finishWidebandTransmission(stop <-chan struct{}, profile ScanProfile, device SDRDevice, transmission *widebandTransmission) {
+func (r *Runtime) finishWidebandTransmission(stop <-chan struct{}, profile ScanProfile, device SDRDevice, transmission *widebandTransmission) bool {
 	if transmission == nil {
-		return
+		return true
 	}
 	duration := time.Since(transmission.startedAt).Seconds()
+	if transmission.audioRate > 0 && len(transmission.audio) > 0 {
+		duration = float64(len(transmission.audio)) / float64(transmission.audioRate)
+	}
 	if duration < .1 {
 		duration = .1
 	}
@@ -2006,15 +2346,22 @@ func (r *Runtime) finishWidebandTransmission(stop <-chan struct{}, profile ScanP
 		SignalDBFS: transmission.signalDB, NoiseDBFS: transmission.noiseDB, Modulation: mode,
 		ProtocolName: transmission.channel.Decoder, Label: &label, DeviceID: device.ID, Confidence: .82}
 	if profile.Settings.RecordAudio && len(transmission.audio) > 0 {
-		filename := fmt.Sprintf("%s-%.0f-%s.wav", time.Now().UTC().Format("20060102T150405.000Z"), transmission.channel.FrequencyHz, strings.ToLower(mode))
+		filename := fmt.Sprintf("%s-%.0f-%s-%s.wav", time.Now().UTC().Format("20060102T150405.000Z"), transmission.channel.FrequencyHz, strings.ToLower(mode), event.ID)
 		path := filepath.Join(r.dataDirectory, "Recordings", time.Now().UTC().Format("2006-01-02"), filename)
 		if err := WriteMonoWAV(path, transmission.audio, transmission.audioRate); err == nil {
 			event.AudioPath = &path
+		} else {
+			event.MediaIssues = append(event.MediaIssues, "Audio recording failed: "+err.Error())
+			r.setRuntimeError(event.MediaIssues[0])
 		}
 	}
+	event.TranscriptionRequested = profile.Settings.TranscribeVoice && event.AudioPath != nil
 	if err := r.Events.Append(event); err != nil {
 		r.setRuntimeError(err.Error())
-		return
+		return false
+	}
+	if len(event.MediaIssues) > 0 {
+		return false
 	}
 	if transmission.channel.Decoder != nil && r.decoderReady(*transmission.channel.Decoder) {
 		spec := CaptureSpec{CenterFrequencyHz: int64(math.Round(transmission.channel.FrequencyHz)), SampleRateHz: transmission.audioRate}
@@ -2023,4 +2370,12 @@ func (r *Runtime) finishWidebandTransmission(stop <-chan struct{}, profile ScanP
 	if profile.Settings.TranscribeVoice && event.AudioPath != nil {
 		go r.transcribeEvent(stop, event.ID, event.FrequencyHz, *event.AudioPath)
 	}
+	return true
+}
+
+func (r *Runtime) mapperTime() time.Time {
+	if r.mapperNow != nil {
+		return r.mapperNow()
+	}
+	return time.Now()
 }

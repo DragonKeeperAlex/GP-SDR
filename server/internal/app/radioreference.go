@@ -132,14 +132,27 @@ func newRadioReferenceClient() *radioReferenceClient {
 func (client *radioReferenceClient) Status() RadioReferenceStatus {
 	credentials := RadioReferenceCredentialUpdate{Username: client.username, Password: client.password, AppKey: client.appKey}
 	status := RadioReferenceStatus{Endpoint: client.endpoint, AccountHint: maskedAccount(client.username),
-		CredentialSource: radioReferenceCredentialSource(credentials), CanManage: runtime.GOOS == "darwin", AppKeyConfigured: client.appKey != ""}
+		CredentialSource: radioReferenceCredentialSource(credentials), CanManage: runtime.GOOS == "darwin" || runtime.GOOS == "linux", AppKeyConfigured: client.appKey != ""}
+	if radioReferenceEnvironmentConfigured() {
+		status.CanManage = false
+	}
 	if client.username == "" || client.password == "" || client.appKey == "" {
 		status.State = "setup"
-		status.Note = "Add a premium account and approved application key. On macOS, GP-SDR stores them in Keychain."
+		if runtime.GOOS == "linux" {
+			if _, err := loadProtectedRadioReferenceCredentials(); err != nil {
+				status.State = "error"
+				status.Note = err.Error()
+				return status
+			}
+		}
+		status.Note = "Add a premium account and approved application key. On this Pi, use the local console to store them in private OS configuration; macOS uses Keychain."
 		return status
 	}
 	status.State = "ready"
 	status.Note = "RadioReference location import is configured."
+	if radioReferenceEnvironmentConfigured() {
+		status.Note += " Credentials are managed by the service environment."
+	}
 	return status
 }
 

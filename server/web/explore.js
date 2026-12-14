@@ -26,7 +26,7 @@
       data=result;page=0;refreshChoices();
       if(selected&&!data.rows.some(row=>row.key===selected)){selected='';detailRequest++;byID('explore-detail').textContent='Select a frequency to inspect its captures.';}
       render();
-      byID('explore-status').textContent=`${data.events.toLocaleString()} matching recorded events from ${data.loadedEvents.toLocaleString()} loaded journal records (up to 25,000). Simulated events excluded. Audio/IQ counts are journal links, not a file-integrity check.`;
+      byID('explore-status').textContent=`${data.events.toLocaleString()} matching recorded events from ${data.loadedEvents.toLocaleString()} loaded journal records. Simulated events excluded. Audio/IQ counts are journal links, not a file-integrity check. ${data.coverageNote||''}`;
     } catch(error) { if(id===requestID)byID('explore-status').textContent='Could not load history: '+error.message; }
   }
   function render() {

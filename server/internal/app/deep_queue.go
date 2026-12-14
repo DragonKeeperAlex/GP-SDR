@@ -11,6 +11,7 @@ import (
 )
 
 type DeepAnalysisJob struct {
+	CompletesLive bool                `json:"completesLive,omitempty"`
 	ResultApplied bool                `json:"resultApplied,omitempty"`
 	ID            string              `json:"id"`
 	Event         TransmissionEvent   `json:"event"`
@@ -36,7 +37,7 @@ type DeepAnalysisQueue struct {
 func NewDeepAnalysisQueue(dataDirectory string, analyzer *LocalAIAnalyzer) *DeepAnalysisQueue {
 	if analyzer != nil {
 		// Home-server stalls must not occupy the Pi first-pass semaphore.
-		analyzer = &LocalAIAnalyzer{client: analyzer.client, semaphore: analyzer.semaphore, remoteSemaphore: make(chan struct{}, 1), learning: analyzer.learning, profiles: analyzer.profiles}
+		analyzer = &LocalAIAnalyzer{client: analyzer.client, semaphore: analyzer.semaphore, remoteSemaphore: analyzer.remoteSemaphore, learning: analyzer.learning, profiles: analyzer.profiles}
 	}
 	q := &DeepAnalysisQueue{path: filepath.Join(dataDirectory, "Data", "deep-analysis-queue.json"), analyzer: analyzer}
 	if data, err := os.ReadFile(q.path); err == nil {
@@ -60,16 +61,28 @@ func NewDeepAnalysisQueue(dataDirectory string, analyzer *LocalAIAnalyzer) *Deep
 }
 
 func (q *DeepAnalysisQueue) Enqueue(event TransmissionEvent) (DeepAnalysisJob, bool, error) {
+	return q.enqueue(event, false)
+}
+
+func (q *DeepAnalysisQueue) enqueue(event TransmissionEvent, completesLive bool) (DeepAnalysisJob, bool, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.loadError != nil {
 		return DeepAnalysisJob{}, false, q.loadError
 	}
 	fingerprint := event.ID
-	for _, job := range q.jobs {
-		if job.Fingerprint == fingerprint && job.Status != "discarded" {
-			return job, false, nil
+	for index, job := range q.jobs {
+		if job.Fingerprint != fingerprint || job.Status == "discarded" {
+			continue
 		}
+		if completesLive && !job.CompletesLive {
+			q.jobs[index].CompletesLive = true
+			if err := q.saveLocked(); err != nil {
+				q.jobs[index] = job
+				return DeepAnalysisJob{}, false, err
+			}
+		}
+		return q.jobs[index], false, nil
 	}
 	previous := append([]DeepAnalysisJob(nil), q.jobs...)
 	if len(q.jobs) >= 1000 {
@@ -78,7 +91,7 @@ func (q *DeepAnalysisQueue) Enqueue(event TransmissionEvent) (DeepAnalysisJob, b
 		}
 		retained := make([]DeepAnalysisJob, 0, len(q.jobs))
 		for _, job := range q.jobs {
-			if job.Status != "complete" && job.Status != "discarded" {
+			if (job.Status != "complete" || !job.ResultApplied) && job.Status != "discarded" {
 				retained = append(retained, job)
 			}
 		}
@@ -91,7 +104,7 @@ func (q *DeepAnalysisQueue) Enqueue(event TransmissionEvent) (DeepAnalysisJob, b
 	}
 
 	now := time.Now().UTC()
-	job := DeepAnalysisJob{ID: NewID(), Event: event, Fingerprint: fingerprint, Status: "pending", CreatedAt: now, UpdatedAt: now}
+	job := DeepAnalysisJob{ID: NewID(), Event: event, CompletesLive: completesLive, Fingerprint: fingerprint, Status: "pending", CreatedAt: now, UpdatedAt: now}
 	q.jobs = append(q.jobs, job)
 	if err := q.saveLocked(); err != nil {
 		q.jobs = previous
@@ -109,9 +122,27 @@ func (q *DeepAnalysisQueue) List() []DeepAnalysisJob {
 	return append([]DeepAnalysisJob{}, q.jobs...)
 }
 
+func (q *DeepAnalysisQueue) hasLiveJob(eventID string) bool {
+	if q == nil {
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, job := range q.jobs {
+		if job.Event.ID == eventID && job.CompletesLive && job.Status != "discarded" && !job.ResultApplied {
+			return true
+		}
+	}
+	return false
+}
+
 func (q *DeepAnalysisQueue) Process(ctx context.Context, config LocalAIConfig, limit int) []DeepAnalysisJob {
+	return q.process(ctx, config, limit, func(DeepAnalysisJob) bool { return true }, func(DeepAnalysisJob) *SignalIntelligence { return nil })
+}
+
+func (q *DeepAnalysisQueue) process(ctx context.Context, config LocalAIConfig, limit int, admit func(DeepAnalysisJob) bool, existing func(DeepAnalysisJob) *SignalIntelligence) []DeepAnalysisJob {
 	if config.ComputeMode == "off" || (!config.Enabled && !config.RemoteEnabled) || q.analyzer == nil {
-		return nil
+		return q.List()
 	}
 	if config.ComputeMode == "" && validateLocalAIEndpoint(config.RemoteEndpoint) != nil {
 		return nil
@@ -124,43 +155,35 @@ func (q *DeepAnalysisQueue) Process(ctx context.Context, config LocalAIConfig, l
 		limit = 1
 	}
 	q.mu.Lock()
-	previous := append([]DeepAnalysisJob(nil), q.jobs...)
-	selected := make([]int, 0)
-	for i := range q.jobs {
-		if (q.jobs[i].Status == "pending" || q.jobs[i].Status == "retry") && (q.jobs[i].NextAttemptAt == nil || !time.Now().Before(*q.jobs[i].NextAttemptAt)) {
-			q.jobs[i].Status = "running"
-			q.jobs[i].Attempts++
-			selected = append(selected, i)
-			if limit > 0 && len(selected) >= limit {
-				break
-			}
-		}
-	}
-	if len(selected) == 0 {
-		q.mu.Unlock()
-		return q.List()
-	}
-	if err := q.saveLocked(); err != nil {
-		q.jobs = previous
-		q.mu.Unlock()
-		return q.List()
-	}
+	total := len(q.jobs)
 	q.mu.Unlock()
-	for _, index := range selected {
+	attempted := 0
+	for index := 0; index < total && attempted < limit && ctx.Err() == nil; index++ {
 		q.mu.Lock()
-		event := q.jobs[index].Event
-		discarded := q.jobs[index].Status == "discarded"
-		q.mu.Unlock()
-		if discarded {
+		job := q.jobs[index]
+		due := (job.Status == "pending" || job.Status == "retry") &&
+			(job.NextAttemptAt == nil || !time.Now().Before(*job.NextAttemptAt))
+		if !due || !admit(job) {
+			q.mu.Unlock()
 			continue
 		}
+		q.jobs[index].Status = "running"
+		q.jobs[index].Attempts++
+		if err := q.saveLocked(); err != nil {
+			q.jobs[index] = job
+			q.mu.Unlock()
+			return q.List()
+		}
+		q.mu.Unlock()
+		attempted++
 		var result SignalIntelligence
 		var err error
-		if config.ComputeMode == "" {
-			remote := &LocalAIAnalyzer{client: q.analyzer.client, semaphore: q.analyzer.remoteSemaphore, learning: q.analyzer.learning, profiles: q.analyzer.profiles}
-			result, err = remote.analyzeWithConfig(ctx, event, LocalAIConfig{Enabled: true, Endpoint: config.RemoteEndpoint, Model: config.RemoteModel, Profile: "deep", MinimumConfidence: config.RemoteMinConfidence, ContextLength: config.ContextLength})
+		if job.Result != nil {
+			result = *job.Result
+		} else if applied := existing(job); applied != nil {
+			result = *applied
 		} else {
-			result, err = q.analyzer.analyzePreferred(ctx, event, normalizeLocalAIConfig(config))
+			result, err = q.analyzer.analyzePreferred(ctx, job.Event, normalizeLocalAIConfig(config))
 		}
 		q.mu.Lock()
 		if q.jobs[index].Status == "discarded" {
@@ -238,6 +261,7 @@ type DeepAnalysisQueueSummary struct {
 	Running   int    `json:"running"`
 	Retry     int    `json:"retry"`
 	Complete  int    `json:"complete"`
+	Applied   int    `json:"applied"`
 	LastError string `json:"lastError,omitempty"`
 }
 
@@ -266,6 +290,9 @@ func (q *DeepAnalysisQueue) summary() *DeepAnalysisQueueSummary {
 			}
 		case "complete":
 			result.Complete++
+			if job.ResultApplied {
+				result.Applied++
+			}
 		}
 	}
 	return result

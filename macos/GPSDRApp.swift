@@ -185,7 +185,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             DispatchQueue.main.async {
                 guard let self else { return }
                 if ready {
-                    self.webView.load(URLRequest(url: url))
+                    let security = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appendingPathComponent("GP-SDR/Security", isDirectory: true)
+                    self.webView.loadFileURL(security.appendingPathComponent("bootstrap.html"), allowingReadAccessTo: security)
                 } else if attempt < 120 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.loadConsole(attempt: attempt + 1) }
                 } else {
@@ -220,6 +221,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "gpsdrNative", let body = message.body as? [String: Any], let action = body["action"] as? String else { return }
+        let configured = URL(string: "http://127.0.0.1:\(serverPort)/")!
+        let trusted = message.frameInfo.isMainFrame && gpsdrSameOrigin(message.frameInfo.request.url, configured)
+        let retry = message.frameInfo.isMainFrame && message.frameInfo.request.url?.absoluteString == "about:blank" && action == "retryInterface"
+        guard trusted || retry else { return }
         switch action {
         case "chooseLocalDatabaseFolder":
             chooseLocalDatabaseFolder()
@@ -327,13 +332,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if let host = navigationAction.request.url?.host,
-           host != "127.0.0.1" && host != "localhost" {
-            if let url = navigationAction.request.url { NSWorkspace.shared.open(url) }
-            decisionHandler(.cancel)
-        } else {
-            decisionHandler(.allow)
-        }
+        let configured = URL(string: "http://127.0.0.1:\(serverPort)/")!
+        let bootstrap = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appendingPathComponent("GP-SDR/Security/bootstrap.html")
+        let allowed = gpsdrAllowedNavigation(navigationAction.request.url, configured, bootstrap)
+        if !allowed && navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url,
+           ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.user == nil, url.password == nil { NSWorkspace.shared.open(url) }
+        decisionHandler(allowed ? .allow : .cancel)
+    }
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        let configured = URL(string: "http://127.0.0.1:\(serverPort)/")!
+        let bootstrap = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appendingPathComponent("GP-SDR/Security/bootstrap.html")
+        decisionHandler(gpsdrAllowedNavigation(response.response.url, configured, bootstrap) ? .allow : .cancel)
     }
 }
 
@@ -345,4 +354,16 @@ struct GPSDRApplication {
         application.delegate = delegate
         application.run()
     }
+}
+
+private func gpsdrSameOrigin(_ a: URL?, _ b: URL?) -> Bool {
+    guard let a, let b, a.user == nil, a.password == nil, b.user == nil, b.password == nil,
+      let scheme = a.scheme?.lowercased(), ["http", "https"].contains(scheme), scheme == b.scheme?.lowercased(),
+      let host = a.host?.lowercased(), !host.isEmpty, host == b.host?.lowercased() else { return false }
+    let port = scheme == "https" ? 443 : 80, x = a.port ?? port, y = b.port ?? port
+    return (1...65535).contains(x) && (1...65535).contains(y) && x == y
+}
+private func gpsdrAllowedNavigation(_ url: URL?, _ configured: URL, _ bootstrap: URL) -> Bool {
+    guard let url else { return false }
+    return gpsdrSameOrigin(url, configured) || (url.isFileURL && url.query == nil && url.fragment == nil && url.standardizedFileURL == bootstrap.standardizedFileURL) || url.absoluteString == "about:blank"
 }

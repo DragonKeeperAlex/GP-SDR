@@ -28,6 +28,8 @@ type FPVReceiverRequest struct {
 }
 
 type FPVReceiverStatus struct {
+	Supported    bool      `json:"supported"`
+	Note         string    `json:"note"`
 	Running      bool      `json:"running"`
 	DeviceID     string    `json:"deviceID,omitempty"`
 	FrequencyHz  float64   `json:"frequencyHz,omitempty"`
@@ -40,6 +42,7 @@ type FPVReceiverStatus struct {
 }
 
 type fpvReceiverState struct {
+	done      chan struct{}
 	mu        sync.RWMutex
 	status    FPVReceiverStatus
 	command   *exec.Cmd
@@ -105,6 +108,12 @@ func (r *Runtime) FPVStatus() FPVReceiverStatus {
 	r.fpv.mu.Lock()
 	defer r.fpv.mu.Unlock()
 	_, _, _, r.fpv.status.BackendReady = fpvBackend()
+	r.fpv.status.Supported = runtime.GOOS == "darwin"
+	if !r.fpv.status.Supported {
+		r.fpv.status.Note = "Analog FPV is unsupported on this Pi/Linux build. The current backend requires macOS FPV Viewer; installing a Pi receive pipeline is separate work."
+	} else if !r.fpv.status.BackendReady {
+		r.fpv.status.Note = "Install FPV Viewer on this Mac to enable this backend."
+	}
 	if info, err := os.Stat(r.fpv.framePath); err == nil {
 		r.fpv.status.FrameUpdated, r.fpv.status.FrameBytes = info.ModTime(), info.Size()
 	}
@@ -112,6 +121,8 @@ func (r *Runtime) FPVStatus() FPVReceiverStatus {
 }
 
 func (r *Runtime) StartFPV(request FPVReceiverRequest) (FPVReceiverStatus, error) {
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
 	if r.fpv == nil {
 		return FPVReceiverStatus{}, errors.New("FPV receiver is unavailable")
 	}
@@ -125,17 +136,23 @@ func (r *Runtime) StartFPV(request FPVReceiverRequest) (FPVReceiverStatus, error
 	if device.ID == "" {
 		return r.FPVStatus(), errors.New("select a connected receiver")
 	}
+	if err := receiverUsable(device); err != nil {
+		return r.FPVStatus(), err
+	}
 	if !isFinite(request.FrequencyHz) || request.FrequencyHz < 1e6 || request.FrequencyHz > 6e9 {
 		return r.FPVStatus(), errors.New("enter a valid frequency supported by the receiver")
 	}
 	if (device.FrequencyMinimumHz > 0 && request.FrequencyHz < device.FrequencyMinimumHz) || (device.FrequencyMaximumHz > 0 && request.FrequencyHz > device.FrequencyMaximumHz) {
 		return r.FPVStatus(), fmt.Errorf("%s cannot tune %.3f MHz", device.Name, request.FrequencyHz/1e6)
 	}
+	if err := r.receiverOwnership.check([]SDRDevice{device}, "FPV video"); err != nil {
+		return r.FPVStatus(), err
+	}
 	python, script, runtimeRoot, ok := fpvBackend()
 	if !ok {
-		return r.FPVStatus(), errors.New("FPV video backend is not installed; install FPV Viewer first")
+		return r.FPVStatus(), errors.New(r.FPVStatus().Note)
 	}
-	r.StopFPV()
+
 	var err error
 	request, err = normalizeFPVRequest(request, device)
 	if err != nil {
@@ -160,6 +177,11 @@ func (r *Runtime) StartFPV(request FPVReceiverRequest) (FPVReceiverStatus, error
 	if device.Kind == "RTL-TCP" || device.Driver == "Android USB" {
 		return r.FPVStatus(), errors.New("this remote receiver does not expose the continuous local IQ source required by the FPV decoder")
 	}
+	r.stopFPV()
+	release, err := r.reserveReceivers("FPV video", []SDRDevice{device})
+	if err != nil {
+		return r.FPVStatus(), err
+	}
 	args := []string{script, "--sdr", driver, "--freq", fmt.Sprintf("%.0f", request.FrequencyHz), "--samp-rate", fmt.Sprintf("%d", request.SampleRateHz), "--gain", fmt.Sprintf("%.1f", request.GainDB), "--standard", request.Standard, "--no-keys", "--no-window", "--frame-out", r.fpv.framePath}
 	if device.Kind == "HackRF" {
 		args = append(args, "--lna", fmt.Sprintf("%.0f", request.LNAGainDB), "--vga", fmt.Sprintf("%.0f", request.VGAGainDB))
@@ -175,15 +197,20 @@ func (r *Runtime) StartFPV(request FPVReceiverRequest) (FPVReceiverStatus, error
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output
 	if err := cmd.Start(); err != nil {
+		release()
 		return r.FPVStatus(), err
 	}
 	r.fpv.mu.Lock()
 	r.fpv.command = cmd
+	done := make(chan struct{})
+	r.fpv.done = done
 	r.fpv.stop = make(chan struct{})
 	r.fpv.status = FPVReceiverStatus{Running: true, DeviceID: device.ID, FrequencyHz: request.FrequencyHz, Standard: request.Standard, StartedAt: time.Now(), BackendReady: true}
 	stop := r.fpv.stop
 	r.fpv.mu.Unlock()
 	go func() {
+		defer close(done)
+		defer release()
 		err := cmd.Wait()
 		r.fpv.mu.Lock()
 		defer r.fpv.mu.Unlock()
@@ -208,11 +235,17 @@ func (r *Runtime) StartFPV(request FPVReceiverRequest) (FPVReceiverStatus, error
 }
 
 func (r *Runtime) StopFPV() FPVReceiverStatus {
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
+	return r.stopFPV()
+}
+func (r *Runtime) stopFPV() FPVReceiverStatus {
 	if r.fpv == nil {
 		return FPVReceiverStatus{}
 	}
 	r.fpv.mu.Lock()
 	cmd, stop := r.fpv.command, r.fpv.stop
+	done := r.fpv.done
 	r.fpv.command = nil
 	r.fpv.status.Running = false
 	if stop != nil {
@@ -223,6 +256,11 @@ func (r *Runtime) StopFPV() FPVReceiverStatus {
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Signal(os.Interrupt)
 		time.AfterFunc(2*time.Second, func() { _ = cmd.Process.Kill() })
+	}
+	if !waitReceiverDone(done) {
+		r.fpv.mu.Lock()
+		r.fpv.status.LastError = "Receiver release is still pending"
+		r.fpv.mu.Unlock()
 	}
 	return r.FPVStatus()
 }

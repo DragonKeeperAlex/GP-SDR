@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -24,9 +25,22 @@ func appendDurableJSON(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	_, err = file.Write(append(data, '\n'))
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return err
+	}
+	line := append(data, '\n')
+	n, err := file.Write(line)
+	if err == nil && n != len(line) {
+		err = io.ErrShortWrite
+	}
 	if err == nil {
 		err = file.Sync()
+	}
+	if err != nil && info.Mode().IsRegular() {
+		// Do not append later updates behind a torn failed record.
+		err = errors.Join(err, file.Truncate(info.Size()), file.Sync())
 	}
 	return errors.Join(err, file.Close())
 }
@@ -57,6 +71,16 @@ func appendDurableJSONBatch(path string, values []TransmissionEvent) error {
 
 func (s *EventStore) persistUpdateLocked(index int) error {
 	return appendDurableJSON(s.updatesPath(), s.events[index])
+}
+
+// commitEventLocked is the only publication point for event updates.
+func (s *EventStore) commitEventLocked(index int, event TransmissionEvent) error {
+	if err := appendDurableJSON(s.updatesPath(), event); err != nil {
+		return err
+	}
+	s.events[index] = event
+	s.indexEventLocked(event)
+	return nil
 }
 
 func (s *EventStore) loadUpdates() error {

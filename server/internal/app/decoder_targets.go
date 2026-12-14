@@ -100,6 +100,21 @@ func decoderDwellMilliseconds(decoder string) int {
 	return 300
 }
 
+// mapperDecoderRequest preserves assigned decoder aliases such as p25 and pocsag1200.
+func mapperDecoderRequest(frequencyHz float64, assigned string, waveform *SignalIntelligence) string {
+	if assigned = strings.TrimSpace(assigned); assigned != "" {
+		return assigned
+	}
+	candidate, hasCandidate := decoderCandidate(frequencyHz, "")
+	if hasCandidate && candidate.Exact {
+		return candidate.DecoderID
+	}
+	if waveform != nil && waveform.Modulation == "DIGITAL" {
+		return "dsd-fme"
+	}
+	return candidate.DecoderID
+}
+
 func decoderCandidate(frequencyHz float64, explicitDecoder string) (DecoderCandidate, bool) {
 	requestedDecoder := strings.ToLower(strings.TrimSpace(explicitDecoder))
 	MHz := frequencyHz / 1e6
@@ -134,13 +149,30 @@ func candidateForDecoder(decoder string, MHz float64, exact bool) DecoderCandida
 	case "dump1090":
 		return DecoderCandidate{DecoderID: "dump1090", Protocol: "ADS-B / Mode S candidate", Label: "Aircraft transponder activity", Mode: "DIGITAL", Reason: "RF activity near 1090 MHz", Exact: exact}
 	case "multimon-ng":
-		return DecoderCandidate{DecoderID: "multimon-ng", Protocol: "Paging / signaling candidate", Label: "Paging or signaling activity", Mode: "DIGITAL", Reason: "RF activity in a configured paging/signaling band", Exact: exact}
+		return DecoderCandidate{DecoderID: requested, Protocol: "Paging / signaling candidate", Label: "Paging or signaling activity", Mode: "DIGITAL", Reason: "RF activity in a configured paging/signaling band", Exact: exact}
 	case "acarsdec":
 		return DecoderCandidate{DecoderID: "acarsdec", Protocol: "ACARS candidate", Label: "Aircraft datalink activity", Mode: "AM", Reason: "RF activity on a common North American ACARS channel", Exact: exact}
 	case "ais":
 		return DecoderCandidate{DecoderID: "ais", Protocol: "AIS candidate", Label: "Marine vessel data activity", Mode: "DIGITAL", Reason: "RF activity on AIS 1 or AIS 2", Exact: exact}
 	}
 	return DecoderCandidate{DecoderID: decoder, Protocol: strings.TrimSpace(decoder) + " candidate", Label: "Decoder candidate", Mode: "DIGITAL", Reason: "RF activity on a decoder-assigned target", Exact: exact}
+}
+
+// Pinned multimon-ng 1.6.0 CLI from Scripts/install_optional_decoders_macos.sh.
+var multimonDemodulators = []string{"POCSAG512", "POCSAG1200", "POCSAG2400", "FLEX", "AFSK1200"}
+
+func multimonModes(requested string) []string {
+	requested = strings.ToLower(strings.TrimSpace(requested))
+	switch requested {
+	case "multimon-ng":
+		return multimonDemodulators
+	case "pocsag":
+		return multimonDemodulators[:3]
+	case "pocsag512", "pocsag1200", "pocsag2400", "flex", "afsk1200":
+		return []string{strings.ToUpper(requested)}
+	default:
+		return nil
+	}
 }
 
 func canonicalDecoderID(value string) string {
@@ -162,9 +194,9 @@ func canonicalDecoderID(value string) string {
 		return "sstv"
 	case "acars":
 		return "acarsdec"
-	case "pocsag", "flex", "mdc1200", "dtmf":
+	case "pocsag", "pocsag512", "pocsag1200", "pocsag2400", "flex", "afsk1200", "mdc1200", "dtmf":
 		return "multimon-ng"
-	case "dmr", "nxdn", "d-star", "ysf", "m17":
+	case "dsd", "dmr", "p25", "p25 phase 1", "p25 phase 2", "p25p1", "p25p2", "nxdn", "nxdn48", "nxdn96", "d-star", "dstar", "ysf", "m17":
 		return "dsd-fme"
 	}
 	return value
@@ -174,7 +206,7 @@ func digitalVoiceProtocol(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "dmr":
 		return "DMR"
-	case "p25", "p25 phase 1", "p25 phase 2":
+	case "p25", "p25 phase 1", "p25 phase 2", "p25p1", "p25p2":
 		return "P25"
 	case "nxdn", "nxdn48", "nxdn96":
 		return "NXDN"
@@ -188,6 +220,19 @@ func digitalVoiceProtocol(value string) string {
 		return "Digital voice"
 	}
 	return ""
+}
+
+func digitalVoiceDecoderHint(decoder, modulation, protocol string) string {
+	// An explicit imported subtype must survive generic DIGITAL event labels.
+	if dsdModeFlag(decoder) != "-fa" {
+		return decoder
+	}
+	for _, value := range []string{modulation, protocol} {
+		if hint := digitalVoiceProtocol(value); hint != "" && hint != "Digital voice" {
+			return hint
+		}
+	}
+	return decoder
 }
 
 func decoderForMode(mode string) string {
@@ -222,7 +267,7 @@ func demodulationModeForDecoder(mode, decoder string) string {
 	if canonicalDecoderID(decoder) == "dsd-fme" || digitalVoiceProtocol(mode) != "" {
 		return "nfm"
 	}
-	if mode == "acars" {
+	if mode == "acars" || canonicalDecoderID(decoder) == "acarsdec" {
 		return "am"
 	}
 	if mode == "auto" || mode == "" || mode == "am" || mode == "nfm" || mode == "wfm" || mode == "fm" {
@@ -235,6 +280,8 @@ func decoderBandwidthHz(decoder string, fallback float64) float64 {
 	switch canonicalDecoderID(decoder) {
 	case "dump1090":
 		return 2_000_000
+	case "dump978":
+		return 2_100_000
 	case "rtl-433":
 		return math.Max(fallback, 250_000)
 	case "ais", "acarsdec":

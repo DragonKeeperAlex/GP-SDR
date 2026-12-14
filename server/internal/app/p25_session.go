@@ -48,6 +48,11 @@ type op25FrequencyEvidence struct {
 }
 
 type op25SystemEvidence struct {
+	NAC         uint16                           `json:"nac"`
+	WACN        *uint32                          `json:"wacn"`
+	SystemID    *uint32                          `json:"sysid"`
+	RFSS        *int                             `json:"rfid"`
+	Site        *int                             `json:"stid"`
 	System      string                           `json:"system"`
 	Active      int                              `json:"network_active"`
 	Freq        float64                          `json:"rxchan"`

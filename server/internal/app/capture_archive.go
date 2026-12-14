@@ -18,20 +18,21 @@ var archiveMu sync.Mutex
 var archiveSizes = map[string]int64{}
 
 type CaptureInterval struct {
-	ReceiverSettings  CaptureSpec `json:"receiverSettings"`
-	ID                string      `json:"id"`
-	JobID             string      `json:"jobID"`
-	DeviceID          string      `json:"deviceID"`
-	RequestedAt       time.Time   `json:"requestedAt"`
-	ReceivedAt        time.Time   `json:"receivedAt"`
-	SampleSeconds     float64     `json:"sampleSeconds"`
-	CenterFrequencyHz int64       `json:"centerFrequencyHz"`
-	SampleRateHz      int         `json:"sampleRateHz"`
-	SampleBytes       int         `json:"sampleBytes"`
-	FrequenciesHz     []float64   `json:"frequenciesHz"`
-	IQPath            string      `json:"iqPath,omitempty"`
-	SHA256            string      `json:"sha256,omitempty"`
-	Error             string      `json:"error,omitempty"`
+	Coverage          *mapperCaptureCoverage `json:"coverage,omitempty"`
+	ReceiverSettings  CaptureSpec            `json:"receiverSettings"`
+	ID                string                 `json:"id"`
+	JobID             string                 `json:"jobID"`
+	DeviceID          string                 `json:"deviceID"`
+	RequestedAt       time.Time              `json:"requestedAt"`
+	ReceivedAt        time.Time              `json:"receivedAt"`
+	SampleSeconds     float64                `json:"sampleSeconds"`
+	CenterFrequencyHz int64                  `json:"centerFrequencyHz"`
+	SampleRateHz      int                    `json:"sampleRateHz"`
+	SampleBytes       int                    `json:"sampleBytes"`
+	FrequenciesHz     []float64              `json:"frequenciesHz"`
+	IQPath            string                 `json:"iqPath,omitempty"`
+	SHA256            string                 `json:"sha256,omitempty"`
+	Error             string                 `json:"error,omitempty"`
 }
 
 func writeDurableFile(path string, data []byte) error {
@@ -84,6 +85,10 @@ func writeCaptureInterval(root string, interval *CaptureInterval, spec CaptureSp
 			SampleRateHz: spec.SampleRateHz, Format: format, CapturedAt: interval.ReceivedAt.Add(-time.Duration(interval.SampleSeconds * float64(time.Second))),
 			SampleBytes: len(data), OriginalRateHz: spec.SampleRateHz, OriginalBytes: len(data), LifecycleStatus: "archived-original",
 			CaptureID: interval.ID, SHA256: interval.SHA256, Valuable: true, ValueReasons: []string{"Original receiver bytes; shared batch capture"}}
+		if interval.Coverage != nil {
+			metadata.CaptureTiming = interval.Coverage.Timing
+			metadata.CapturedAt = interval.ReceivedAt
+		}
 		encoded, err := json.MarshalIndent(metadata, "", "  ")
 		if err != nil {
 			return err
@@ -101,6 +106,9 @@ func writeCaptureInterval(root string, interval *CaptureInterval, spec CaptureSp
 func (r *Runtime) captureFailure(run *mapperRunContext, err error) bool {
 	message := fmt.Sprintf("Capture stopped: %v", err)
 	r.setRuntimeError(message)
+	if run != nil {
+		run.Failure = err
+	}
 	if run != nil && r.mapper != nil {
 		r.mapper.SetJobError(run.JobID, message)
 	}

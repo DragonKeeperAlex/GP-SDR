@@ -2,13 +2,17 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -16,12 +20,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type Server struct {
 	runtime           *Runtime
 	runtimeMu         sync.RWMutex
 	web               fs.FS
+	localToken        string
+	trustedProxies    []*net.IPNet
 	token             string
 	password          *passwordAuth
 	trustProxyHeaders bool
@@ -33,7 +40,18 @@ func NewServer(runtime *Runtime, web fs.FS, host string, port uint16, token stri
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/", s.handleAPI)
 	mux.Handle("/", http.FileServer(http.FS(web)))
-	s.http = &http.Server{Addr: fmt.Sprintf("%s:%d", host, port), Handler: s.securityHeaders(mux)}
+	dispatch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Retire the entire namespace before the mux can redirect a legacy
+		// path to a cleaned path outside the namespace.
+		path := r.URL.Path
+		if path == "/api/transmit" || strings.HasPrefix(path, "/api/transmit/") ||
+			path == "/api/relay" || strings.HasPrefix(path, "/api/relay/") {
+			s.handleRetiredAPI(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	s.http = &http.Server{Addr: fmt.Sprintf("%s:%d", host, port), Handler: s.securityHeaders(dispatch), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
 	return s
 }
 func (s *Server) Handler() http.Handler { return s.http.Handler }
@@ -43,6 +61,12 @@ func (s *Server) Close() error          { return s.http.Close() }
 // SetPasswordAuthentication enables HTTPS-only browser sign-in. Token access
 // remains available for automation and recovery clients.
 func (s *Server) SetPasswordAuthentication(encodedHash string, trustProxyHeaders bool) error {
+	s.trustProxyHeaders = trustProxyHeaders
+	if trustProxyHeaders {
+		if err := s.configureTrustedProxies(os.Getenv("GPSDR_TRUSTED_PROXIES")); err != nil {
+			return err
+		}
+	}
 	if strings.TrimSpace(encodedHash) == "" {
 		return nil
 	}
@@ -51,7 +75,6 @@ func (s *Server) SetPasswordAuthentication(encodedHash string, trustProxyHeaders
 		return err
 	}
 	s.password = auth
-	s.trustProxyHeaders = trustProxyHeaders
 	return nil
 }
 
@@ -81,7 +104,7 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	})
 }
 func (s *Server) authorized(r *http.Request) bool {
-	if s.token == "" || isLoopbackRequest(r) {
+	if s.localAuthorized(r) {
 		return true
 	}
 	if s.password != nil && s.password.validSession(r) {
@@ -91,7 +114,7 @@ func (s *Server) authorized(r *http.Request) bool {
 	if provided == "" {
 		provided = r.URL.Query().Get("token")
 	}
-	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.token)) == 1
+	return s.token != "" && provided != "" && subtle.ConstantTimeCompare([]byte(provided), []byte(s.token)) == 1
 }
 
 // The touchscreen kiosk talks directly to the local server. Trust only a real
@@ -106,7 +129,60 @@ func isLoopbackRequest(r *http.Request) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+func (s *Server) handleRetiredAPI(w http.ResponseWriter, r *http.Request) {
+	if !s.validateRequestBoundary(w, r) {
+		return
+	}
+	if !s.authorized(r) {
+		writeError(w, http.StatusUnauthorized, "Sign in is required to use this GP-SDR console.")
+		return
+	}
+	writeJSON(w, http.StatusGone, map[string]any{
+		"ok":      false,
+		"code":    "receive_only",
+		"message": "GP-SDR is receive-only. This endpoint has been retired.",
+	})
+}
+
 func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
+	limit := int64(1_000_000)
+	if r.URL.Path == "/api/profiles/import-channels" || r.URL.Path == "/api/profiles/import-database" {
+		limit = 5_000_000
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	if r.ContentLength > limit {
+		writeError(w, 413, "Request body is too large.")
+		return
+	}
+	if r.URL.Path == "/api/auth/local" && r.Method == http.MethodPost {
+		mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if mediaType != "application/x-www-form-urlencoded" {
+			writeError(w, 415, "Local sign-in requires a form.")
+			return
+		}
+		s.handleLocalLogin(w, r)
+		return
+	}
+	if !s.validateRequestBoundary(w, r) {
+		return
+	}
+	if r.URL.Path != "/api/auth/login" && r.URL.Path != "/api/auth/status" && !s.authorized(r) {
+		writeError(w, 401, "Sign in is required to use this GP-SDR console.")
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+		mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		allowed := mediaType == "application/json"
+		if r.URL.Path == "/api/profiles/import-channels" || r.URL.Path == "/api/profiles/import-database" {
+			allowed = mediaType == "text/csv" || mediaType == "text/tab-separated-values" || mediaType == "text/plain"
+		}
+		if !allowed {
+			writeError(w, 415, "Unsupported request content type.")
+			return
+		}
+	}
+	r = r.WithContext(context.WithValue(r.Context(), localAccessContextKey{}, s.localAuthorized(r)))
+
 	if r.URL.Path == "/api/auth/status" && r.Method == http.MethodGet {
 		writeJSON(w, http.StatusOK, map[string]bool{"passwordEnabled": s.password != nil, "authenticated": s.authorized(r), "tokenRequired": s.token != ""})
 		return
@@ -164,7 +240,21 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusAccepted, map[string]string{"state": "scheduled", "action": request.Action})
 	case r.Method == "GET" && path == "/api/explore":
-		writeJSON(w, 200, buildExploreData(s.runtime.Events.exploreSnapshot(), s.runtime.Profiles.All(), r))
+		data := buildExploreData(s.runtime.Events.exploreSnapshot(), s.runtime.Profiles.All(), r)
+		byID := map[string]MapperFrequencyRecord{}
+		for _, record := range s.runtime.mapper.RecordSnapshot() {
+			if record.ScopeVersion == 2 {
+				byID[record.ID] = record
+			}
+		}
+		for i := range data.Rows {
+			if record, ok := byID[data.Rows[i].Key]; ok {
+				checks, hits := record.HourlyChecks, record.HourlyHits
+				data.Rows[i].ObservedChecks = &checks
+				data.Rows[i].SamplingHits = &hits
+			}
+		}
+		writeJSON(w, 200, data)
 	case r.Method == "GET" && path == "/api/explore/captures":
 		items := []TransmissionEvent{}
 		for _, event := range s.runtime.Events.exploreSnapshot() {
@@ -173,6 +263,10 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSON(w, 200, items)
+	case r.Method == "GET" && path == "/api/release":
+		writeJSON(w, 200, deliveryStatus())
+	case r.Method == "GET" && path == "/api/capabilities":
+		writeJSON(w, 200, measurementCapabilities())
 	case r.Method == "GET" && path == "/api/devices":
 		writeJSON(w, 200, s.runtime.Devices())
 	case r.Method == "PUT" && path == "/api/devices/pluto-transport":
@@ -254,7 +348,9 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "GET" && path == "/api/decoders":
 		writeJSON(w, 200, s.runtime.Decoders())
 	case r.Method == "GET" && path == "/api/integrations":
-		writeJSON(w, 200, s.runtime.Integrations())
+		overview := s.runtime.Integrations()
+		overview.RadioReference.CanManage = overview.RadioReference.CanManage && requestIsLocal(r)
+		writeJSON(w, 200, overview)
 	case r.Method == "GET" && path == "/api/local-ai":
 		status := s.runtime.LocalAIStatus()
 		status.CanManage = requestIsLocal(r)
@@ -362,6 +458,33 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(s.runtime.LearningJSONL())
 	case r.Method == "GET" && path == "/api/analysis":
 		writeJSON(w, 200, s.runtime.DeferredAnalysisStatus())
+	case r.Method == "POST" && path == "/api/analysis/retry":
+		var body struct {
+			IDs []string `json:"ids"`
+		}
+		if !decodeBody(w, r, &body) {
+			return
+		}
+		err := s.runtime.RetryStoredAnalysis(body.IDs)
+		writeResult(w, s.runtime.DeferredAnalysisStatus(), err, http.StatusOK)
+	case r.Method == "POST" && path == "/api/transcription/retry":
+		var body struct {
+			IDs []string `json:"ids"`
+		}
+		if !decodeBody(w, r, &body) {
+			return
+		}
+		if len(body.IDs) < 1 || len(body.IDs) > 100 {
+			writeError(w, 400, "select between 1 and 100 recordings")
+			return
+		}
+		var err error
+		for _, id := range body.IDs {
+			if err = s.runtime.analogTranscription.enqueue(id, true); err != nil {
+				break
+			}
+		}
+		writeResult(w, s.runtime.DeferredAnalysisStatus(), err, http.StatusOK)
 	case r.Method == "POST" && path == "/api/analysis/start":
 		var body struct {
 			JobID       string `json:"jobID"`
@@ -448,12 +571,25 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		status, err := s.runtime.CleanStorageNow()
 		writeResult(w, status, err, 200)
+	case r.Method == "POST" && path == "/api/tuner/mapper-takeover":
+		var request TunerRequest
+		if !decodeBody(w, r, &request) {
+			return
+		}
+		preview, err := s.runtime.MapperTakeoverPreview(request)
+		if errors.Is(err, errMapperTakeoverConflict) {
+			writeError(w, http.StatusConflict, err.Error())
+		} else {
+			writeResult(w, preview, err, http.StatusOK)
+		}
 	case r.Method == "POST" && path == "/api/tuner/start":
 		var request TunerRequest
 		if !decodeBody(w, r, &request) {
 			return
 		}
-		if err := s.runtime.Tune(request); err != nil {
+		if err := s.runtime.Tune(request); errors.Is(err, errMapperTakeoverConflict) {
+			writeError(w, http.StatusConflict, err.Error())
+		} else if err != nil {
 			writeError(w, 400, err.Error())
 		} else {
 			writeJSON(w, 200, s.runtime.Status())
@@ -472,7 +608,7 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, result, err, 200)
 	case r.Method == "PUT" && path == "/api/radioreference/credentials":
 		if !requestIsLocal(r) {
-			writeError(w, http.StatusForbidden, "RadioReference credentials can only be changed from the GP-SDR Mac.")
+			writeError(w, http.StatusForbidden, "RadioReference credentials can only be changed from the local GP-SDR computer.")
 			return
 		}
 		var credentials RadioReferenceCredentialUpdate
@@ -483,7 +619,7 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, result, err, 200)
 	case r.Method == "DELETE" && path == "/api/radioreference/credentials":
 		if !requestIsLocal(r) {
-			writeError(w, http.StatusForbidden, "RadioReference credentials can only be changed from the GP-SDR Mac.")
+			writeError(w, http.StatusForbidden, "RadioReference credentials can only be changed from the local GP-SDR computer.")
 			return
 		}
 		result, err := s.runtime.ClearRadioReferenceCredentials()
@@ -528,8 +664,66 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, status, err, 200)
 	case r.Method == "POST" && path == "/api/range-sync/now":
 		writeJSON(w, 200, s.runtime.SyncRangesNow())
+	case r.Method == "GET" && path == "/api/mapper/records.csv":
+		page, err := s.runtime.mapper.QueryRecords(MapperRecordQuery{JobID: r.URL.Query().Get("job"), Sort: "frequency", All: true})
+		if err != nil {
+			writeError(w, 400, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", "attachment; filename=gp-sdr-observations.csv")
+		writer := csv.NewWriter(w)
+		writer.Write([]string{"record_id", "frequency_hz", "name", "hits", "checks", "hit_fraction", "location", "system", "site"})
+		for _, record := range page.Records {
+			label := ""
+			if record.Location != nil {
+				label = record.Location.Label
+			}
+			writer.Write([]string{safeSpreadsheetText(record.ID), fmt.Sprint(record.FrequencyHz), safeSpreadsheetText(record.Name), strconv.Itoa(record.Hits), strconv.Itoa(record.Checks), fmt.Sprint(record.Occupancy), safeSpreadsheetText(label), safeSpreadsheetText(record.ScopeSystem), safeSpreadsheetText(record.ScopeSite)})
+		}
+		writer.Flush()
+	case r.Method == "GET" && path == "/api/mapper/records":
+		q := r.URL.Query()
+		revision, _ := strconv.ParseUint(q.Get("revision"), 10, 64)
+		page, err := s.runtime.mapper.QueryRecords(MapperRecordQuery{Search: q.Get("q"), State: q.Get("state"), JobID: q.Get("job"), DeviceID: q.Get("device"), Type: q.Get("type"), Sort: q.Get("sort"), Repeated: q.Get("repeated") == "1", Offset: intQuery(r, "offset", 0), Limit: intQuery(r, "limit", 100), Revision: revision})
+		if err != nil {
+			writeError(w, 409, err.Error())
+		} else {
+			writeJSON(w, 200, page)
+		}
 	case r.Method == "GET" && path == "/api/mapper":
-		writeJSON(w, 200, s.runtime.MapperStatus())
+		writeJSON(w, 200, s.runtime.MapperStatus(r.URL.Query().Get("summary") != "1"))
+	case r.Method == "GET" && path == "/api/v2/coverage":
+		q := r.URL.Query()
+		frequency, frequencyErr := strconv.ParseFloat(q.Get("frequencyHz"), 64)
+		bandwidth, bandwidthErr := strconv.ParseFloat(q.Get("minimumBandwidthHz"), 64)
+		if q.Get("minimumBandwidthHz") == "" {
+			bandwidth, bandwidthErr = 1, nil
+		}
+		start, startErr := time.Parse(time.RFC3339Nano, q.Get("start"))
+		end, endErr := time.Parse(time.RFC3339Nano, q.Get("end"))
+		jobID := strings.TrimSpace(q.Get("job"))
+		if jobID == "" || frequencyErr != nil || !isFinitePositive(frequency) || bandwidthErr != nil ||
+			!isFinitePositive(bandwidth) || startErr != nil || endErr != nil || !end.After(start) || end.Sub(start) > 2*time.Hour {
+			writeError(w, http.StatusBadRequest, "Supply a Mapper job, frequencyHz and an RFC 3339 start and end within two hours.")
+			return
+		}
+		report, err := s.runtime.MapperChannelCoverage(jobID, frequency, bandwidth, start.UTC(), end.UTC())
+		switch {
+		case errors.Is(err, ErrNotFound):
+			writeError(w, http.StatusNotFound, "Mapper job not found")
+		case err != nil:
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+		default:
+			writeJSON(w, http.StatusOK, report)
+		}
+	case r.Method == "POST" && path == "/api/mapper/plans/preview":
+		var job MapperJob
+		if !decodeBody(w, r, &job) {
+			return
+		}
+		preview, err := s.runtime.previewNativeMapperPlan(job)
+		writeResult(w, preview, err, http.StatusOK)
 	case r.Method == "GET" && path == "/api/mapper/progress":
 		writeJSON(w, 200, s.runtime.MapperProgress())
 	case r.Method == "GET" && path == "/api/mapper/jobs":
@@ -541,6 +735,7 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		job.ID = ""
+		job.NativeIntent = nil
 		job.State = "idle"
 		job.Progress = MapperProgress{}
 		job.LastError = ""
@@ -600,16 +795,18 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "POST" && path == "/api/mapper/upload-one":
 		var body struct {
 			FrequencyHz float64 `json:"frequencyHz"`
+			RecordID    string  `json:"recordID"`
 		}
 		if !decodeBody(w, r, &body) {
 			return
 		}
-		writeJSON(w, 200, s.runtime.UploadMapperFrequency(body.FrequencyHz))
+		writeJSON(w, 200, s.runtime.UploadMapperFrequency(body.FrequencyHz, body.RecordID))
 	case r.Method == "POST" && path == "/api/mapper/clear":
 		writeJSON(w, 200, s.runtime.ClearMapperRecords())
 	case r.Method == "POST" && path == "/api/mapper/confirm":
 		var body struct {
 			FrequencyHz float64 `json:"frequencyHz"`
+			RecordID    string  `json:"recordID"`
 			Modulation  string  `json:"modulation"`
 			Protocol    string  `json:"protocol"`
 			Notes       string  `json:"notes"`
@@ -617,7 +814,7 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		if !decodeBody(w, r, &body) {
 			return
 		}
-		result, err := s.runtime.ConfirmMapperLearning(body.FrequencyHz, body.Modulation, body.Protocol, body.Notes)
+		result, err := s.runtime.ConfirmMapperLearning(body.FrequencyHz, body.Modulation, body.Protocol, body.Notes, body.RecordID)
 		writeResult(w, result, err, 200)
 	case r.Method == "GET" && path == "/api/mapper/export.csv":
 		data, _, err := s.runtime.MapperCSV()
@@ -627,6 +824,22 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 		w.Header().Set("Content-Disposition", "attachment; filename=GP-SDR-Mapper.csv")
+		_, _ = w.Write(data)
+	case r.Method == "GET" && path == "/api/mapper/chirp-preview":
+		writeJSON(w, 200, s.runtime.mapper.CHIRPPreview())
+	case r.Method == "GET" && path == "/api/mapper/export-chirp.csv":
+		data, rows, err := s.runtime.MapperCHIRPCSV()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		if rows == 0 {
+			writeError(w, 400, "No verified analog memories are representable. Review the CHIRP export exclusions.")
+			return
+		}
+		w.Header().Set("X-GP-SDR-Exported", strconv.Itoa(rows))
+		w.Header().Set("Content-Disposition", "attachment; filename=GP-SDR-verified-channels.chirp.csv")
 		_, _ = w.Write(data)
 	case r.Method == "GET" && path == "/api/mapper/apps-script.gs":
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -698,6 +911,8 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		} else {
 			writeJSON(w, 200, s.runtime.Events.Recent(intQuery(r, "limit", 200)))
 		}
+	case r.Method == "GET" && path == "/api/images":
+		s.serveEventImage(w, r)
 	case r.Method == "GET" && path == "/api/audio":
 		s.serveEventAudio(w, r)
 	case r.Method == "GET" && path == "/api/live-audio":
@@ -736,122 +951,6 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, item, err, 200)
 	case r.Method == "GET" && path == "/api/receiver-plan":
 		writeJSON(w, 200, s.runtime.Plan())
-	case r.Method == "GET" && path == "/api/transmit/status":
-		writeJSON(w, 200, s.runtime.TransmitStatus())
-	case r.Method == "GET" && path == "/api/relay":
-		writeJSON(w, 200, s.runtime.relay.Status())
-	case r.Method == "PUT" && path == "/api/relay/system-audio":
-		var request struct {
-			Enabled *bool `json:"enabled"`
-		}
-		if !decodeBody(w, r, &request) {
-			return
-		}
-		if request.Enabled == nil {
-			writeError(w, 400, "system audio mode is required")
-			return
-		}
-		result, err := s.runtime.relay.SetSystemAudio(*request.Enabled)
-		writeResult(w, result, err, 200)
-	case r.Method == "PUT" && path == "/api/relay/speaker-mute":
-		var request struct {
-			Muted *bool `json:"muted"`
-		}
-		if !decodeBody(w, r, &request) {
-			return
-		}
-		if request.Muted == nil {
-			writeError(w, 400, "speaker mute state is required")
-			return
-		}
-		result, err := s.runtime.relay.SetSpeakerMuted(*request.Muted)
-		writeResult(w, result, err, 200)
-	case r.Method == "PUT" && path == "/api/relay/volume":
-		var request struct {
-			Volume *float64 `json:"volume"`
-		}
-		if !decodeBody(w, r, &request) {
-			return
-		}
-		if request.Volume == nil {
-			writeError(w, 400, "relay output volume is required")
-			return
-		}
-		result, err := s.runtime.relay.SetOutputVolume(*request.Volume)
-		writeResult(w, result, err, 200)
-	case r.Method == "PUT" && path == "/api/relay":
-		var request struct {
-			Streams []RelayStream    `json:"streams"`
-			Audio   RelayAudioConfig `json:"audio"`
-		}
-		if !decodeBody(w, r, &request) {
-			return
-		}
-		result, err := s.runtime.relay.Configure(request.Streams, request.Audio)
-		writeResult(w, result, err, 200)
-	case r.Method == "POST" && path == "/api/relay/start":
-		status := s.runtime.relay.Start()
-		if status.State == "error" {
-			writeError(w, 400, status.Note)
-			return
-		}
-		writeJSON(w, 200, status)
-	case r.Method == "POST" && path == "/api/relay/stop":
-		writeJSON(w, 200, s.runtime.relay.Stop())
-	case r.Method == "GET" && path == "/api/transmit/fixtures":
-		library, err := s.runtime.FixtureLibrary()
-		writeResult(w, library, err, 200)
-	case r.Method == "POST" && path == "/api/transmit/upload":
-		if !requestIsLocal(r) {
-			writeError(w, http.StatusForbidden, "Transmit audio can only be uploaded from the GP-SDR computer.")
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 51<<20)
-		if err := r.ParseMultipartForm(50 << 20); err != nil {
-			writeError(w, 400, "Choose a WAV file to upload.")
-			return
-		}
-		if r.MultipartForm != nil {
-			defer r.MultipartForm.RemoveAll()
-		}
-		file, header, err := r.FormFile("audio")
-		if err != nil {
-			writeError(w, 400, "Choose a WAV file to upload.")
-			return
-		}
-		defer file.Close()
-		data, err := io.ReadAll(io.LimitReader(file, 50<<20+1))
-		if err != nil {
-			writeError(w, 400, "Unable to read the audio file.")
-			return
-		}
-		if len(data) > 50<<20 {
-			writeError(w, 400, "Audio files are limited to 50 MB.")
-			return
-		}
-		stored, err := s.runtime.SaveTransmitAudio(header.Filename, data)
-		if err != nil {
-			writeError(w, 400, err.Error())
-			return
-		}
-		writeJSON(w, 200, map[string]string{"audioPath": stored})
-	case r.Method == "POST" && path == "/api/transmit":
-		if !requestIsLocal(r) {
-			writeError(w, http.StatusForbidden, "RF transmit can only be started from the GP-SDR computer.")
-			return
-		}
-		var request TransmitRequest
-		if !decodeBody(w, r, &request) {
-			return
-		}
-		status, err := s.runtime.Transmit(request)
-		writeResult(w, status, err, http.StatusAccepted)
-	case r.Method == "POST" && path == "/api/transmit/stop":
-		if !requestIsLocal(r) {
-			writeError(w, http.StatusForbidden, "RF transmit can only be stopped from the GP-SDR computer.")
-			return
-		}
-		writeJSON(w, 200, s.runtime.StopTransmit())
 	default:
 		writeError(w, 404, "Not found.")
 	}
@@ -888,19 +987,12 @@ func (s *Server) secureRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	return s.trustProxyHeaders && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	return s.trustProxyHeaders && s.trustedProxy(r) && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
 func requestIsLocal(r *http.Request) bool {
-	if r.RemoteAddr == "" {
-		return true
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	ip := net.ParseIP(strings.Trim(host, "[]"))
-	return ip != nil && ip.IsLoopback()
+	local, _ := r.Context().Value(localAccessContextKey{}).(bool)
+	return local
 }
 
 func (s *Server) serveLiveAudio(w http.ResponseWriter, r *http.Request) {
@@ -985,16 +1077,25 @@ func (s *Server) serveEventAudio(w http.ResponseWriter, r *http.Request) {
 }
 
 func decodeBody(w http.ResponseWriter, r *http.Request, value any) bool {
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 1_000_000))
+	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(value); err != nil {
 		writeError(w, 400, "Invalid request: "+err.Error())
+		return false
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		writeError(w, 400, "Request must contain one complete JSON value.")
 		return false
 	}
 	return true
 }
 func writeResult(w http.ResponseWriter, value any, err error, status int) {
 	if err != nil {
+		var channelError *ChannelImportError
+		if errors.As(err, &channelError) {
+			writeJSON(w, 400, map[string]any{"ok": false, "message": err.Error(), "importReport": channelError.Report})
+			return
+		}
 		writeError(w, 400, err.Error())
 		return
 	}

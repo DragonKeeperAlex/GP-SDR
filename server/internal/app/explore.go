@@ -17,23 +17,25 @@ type ExploreReference struct {
 	DistanceMiles float64              `json:"distanceMiles"`
 }
 type ExploreRow struct {
-	Key         string               `json:"key"`
-	FrequencyHz float64              `json:"frequencyHz"`
-	Location    *ObservationLocation `json:"location,omitempty"`
-	Count       int                  `json:"count"`
-	Seconds     float64              `json:"seconds"`
-	Audio       int                  `json:"audio"`
-	IQ          int                  `json:"iq"`
-	Decoded     int                  `json:"decoded"`
-	Transcribed int                  `json:"transcribed"`
-	First       time.Time            `json:"first"`
-	Last        time.Time            `json:"last"`
-	PeakDBFS    float64              `json:"peakDBFS"`
-	Hourly      [24]int              `json:"hourly"`
-	Modes       []string             `json:"modes"`
-	Callsigns   []string             `json:"callsigns"`
-	Label       string               `json:"label"`
-	References  []ExploreReference   `json:"references"`
+	ObservedChecks *[24]int             `json:"observedChecks,omitempty"`
+	SamplingHits   *[24]int             `json:"samplingHits,omitempty"`
+	Key            string               `json:"key"`
+	FrequencyHz    float64              `json:"frequencyHz"`
+	Location       *ObservationLocation `json:"location,omitempty"`
+	Count          int                  `json:"count"`
+	Seconds        float64              `json:"seconds"`
+	Audio          int                  `json:"audio"`
+	IQ             int                  `json:"iq"`
+	Decoded        int                  `json:"decoded"`
+	Transcribed    int                  `json:"transcribed"`
+	First          time.Time            `json:"first"`
+	Last           time.Time            `json:"last"`
+	PeakDBFS       float64              `json:"peakDBFS"`
+	Hourly         [24]int              `json:"hourly"`
+	Modes          []string             `json:"modes"`
+	Callsigns      []string             `json:"callsigns"`
+	Label          string               `json:"label"`
+	References     []ExploreReference   `json:"references"`
 }
 type ExploreDay struct {
 	Day   string `json:"day"`
@@ -51,6 +53,7 @@ func (s *EventStore) exploreSnapshot() []TransmissionEvent {
 }
 
 type ExploreData struct {
+	CoverageNote  string            `json:"coverageNote"`
 	Rows          []ExploreRow      `json:"rows"`
 	Days          []ExploreDay      `json:"days"`
 	Events        int               `json:"events"`
@@ -62,6 +65,9 @@ type ExploreData struct {
 }
 
 func exploreKey(event TransmissionEvent) string {
+	if event.MapperRecordKey != "" {
+		return event.MapperRecordKey
+	}
 	if !validExploreLocation(event.Location) {
 		event.Location = nil
 	}
@@ -80,7 +86,7 @@ func buildExploreData(events []TransmissionEvent, profiles []ScanProfile, reques
 	end, _ := time.Parse("2006-01-02", q.Get("to"))
 	minMHz, _ := strconv.ParseFloat(q.Get("min"), 64)
 	maxMHz, _ := strconv.ParseFloat(q.Get("max"), 64)
-	data := ExploreData{Rows: []ExploreRow{}, Days: []ExploreDay{}, Modes: []string{}, Locations: map[string]string{}, LoadedEvents: len(events)}
+	data := ExploreData{CoverageNote: "Heatmap cells count recorded events. An empty cell has unknown RF activity outside recorded sampling checks; it is not measured quiet time. New Mapper sampling counts are separate from time occupancy.", Rows: []ExploreRow{}, Days: []ExploreDay{}, Modes: []string{}, Locations: map[string]string{}, LoadedEvents: len(events)}
 	groups := map[string]*ExploreRow{}
 	days := map[string]int{}
 	modes := map[string]bool{}

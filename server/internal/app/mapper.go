@@ -12,24 +12,30 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 type MapperConfig struct {
-	WebhookURL         string `json:"webhookURL"`
-	SheetURL           string `json:"sheetURL,omitempty"`
-	Contributor        string `json:"contributor,omitempty"`
-	Secret             string `json:"secret,omitempty"`
-	AutoUpload         bool   `json:"autoUpload"`
-	UploadVerifiedOnly bool   `json:"uploadVerifiedOnly"`
-	Mode               string `json:"mode,omitempty"`
-	PreferredMode      string `json:"preferredMode,omitempty"`
-	PreferredDecoder   string `json:"preferredDecoder,omitempty"`
-	DeviceID           string `json:"deviceID,omitempty"`
+	Ranges             []MapperPlanRange `json:"ranges,omitempty"`
+	ResumeOnRestart    bool              `json:"resumeOnRestart,omitempty"`
+	SystemID           string            `json:"systemID,omitempty"`
+	SiteID             string            `json:"siteID,omitempty"`
+	WebhookURL         string            `json:"webhookURL"`
+	SheetURL           string            `json:"sheetURL,omitempty"`
+	Contributor        string            `json:"contributor,omitempty"`
+	Secret             string            `json:"secret,omitempty"`
+	AutoUpload         bool              `json:"autoUpload"`
+	UploadVerifiedOnly bool              `json:"uploadVerifiedOnly"`
+	Mode               string            `json:"mode,omitempty"`
+	PreferredMode      string            `json:"preferredMode,omitempty"`
+	PreferredDecoder   string            `json:"preferredDecoder,omitempty"`
+	DeviceID           string            `json:"deviceID,omitempty"`
 	// UseAllReceivers fans one Mapper template out to every currently connected
 	// receiver when it is started from the Mapper page.
 	UseAllReceivers          bool     `json:"useAllReceivers,omitempty"`
@@ -73,90 +79,109 @@ type MapperConfig struct {
 }
 
 type MapperFrequencyRecord struct {
-	FirstCheckedAt         time.Time            `json:"firstCheckedAt,omitempty"`
-	LastCheckedAt          time.Time            `json:"lastCheckedAt,omitempty"`
-	FrequencyHz            float64              `json:"frequencyHz"`
-	FirstSeen              time.Time            `json:"firstSeen"`
-	LastSeen               time.Time            `json:"lastSeen"`
-	Checks                 int                  `json:"checks"`
-	Hits                   int                  `json:"hits"`
-	DiscoveryChecks        int                  `json:"discoveryChecks,omitempty"`
-	DiscoveryHits          int                  `json:"discoveryHits,omitempty"`
-	IdentifyChecks         int                  `json:"identifyChecks,omitempty"`
-	IdentifyHits           int                  `json:"identifyHits,omitempty"`
-	Occupancy              float64              `json:"occupancy"`
-	StrongestDBFS          float64              `json:"strongestDBFS"`
-	NoiseDBFS              float64              `json:"noiseDBFS"`
-	Modulation             string               `json:"modulation"`
-	ProtocolName           string               `json:"protocolName,omitempty"`
-	Name                   string               `json:"name,omitempty"`
-	Callsigns              []string             `json:"callsigns,omitempty"`
-	Confidence             float64              `json:"confidence"`
-	IdentificationSource   string               `json:"identificationSource,omitempty"`
-	IdentificationVerified bool                 `json:"identificationVerified"`
-	VerificationReason     string               `json:"verificationReason,omitempty"`
-	ReferenceDistanceMiles *float64             `json:"referenceDistanceMiles,omitempty"`
-	CandidateDecoder       string               `json:"candidateDecoder,omitempty"`
-	DetectionStatus        string               `json:"detectionStatus,omitempty"`
-	DetectionEvidence      string               `json:"detectionEvidence,omitempty"`
-	DecoderReady           bool                 `json:"decoderReady"`
-	AnalysisEngine         string               `json:"analysisEngine,omitempty"`
-	AnalysisSummary        string               `json:"analysisSummary,omitempty"`
-	AnalysisEvidence       []string             `json:"analysisEvidence,omitempty"`
-	HourlyHits             [24]int              `json:"hourlyHits"`
-	ActivityTimeZone       string               `json:"activityTimeZone,omitempty"`
-	Location               *ObservationLocation `json:"location,omitempty"`
-	LastTranscript         string               `json:"lastTranscript,omitempty"`
-	JobIDs                 []string             `json:"jobIDs,omitempty"`
-	DeviceIDs              []string             `json:"deviceIDs,omitempty"`
+	LastObservationSequence uint64               `json:"lastObservationSequence,omitempty"`
+	ID                      string               `json:"id,omitempty"`
+	ScopeVersion            int                  `json:"scopeVersion,omitempty"`
+	ScopeSystem             string               `json:"scopeSystem,omitempty"`
+	ScopeSite               string               `json:"scopeSite,omitempty"`
+	HourlyChecks            [24]int              `json:"hourlyChecks,omitempty"`
+	FirstCheckedAt          time.Time            `json:"firstCheckedAt,omitempty"`
+	LastCheckedAt           time.Time            `json:"lastCheckedAt,omitempty"`
+	FrequencyHz             float64              `json:"frequencyHz"`
+	FirstSeen               time.Time            `json:"firstSeen"`
+	LastSeen                time.Time            `json:"lastSeen"`
+	Checks                  int                  `json:"checks"`
+	Hits                    int                  `json:"hits"`
+	DiscoveryChecks         int                  `json:"discoveryChecks,omitempty"`
+	DiscoveryHits           int                  `json:"discoveryHits,omitempty"`
+	IdentifyChecks          int                  `json:"identifyChecks,omitempty"`
+	IdentifyHits            int                  `json:"identifyHits,omitempty"`
+	Occupancy               float64              `json:"occupancy"`
+	StrongestDBFS           float64              `json:"strongestDBFS"`
+	NoiseDBFS               float64              `json:"noiseDBFS"`
+	Modulation              string               `json:"modulation"`
+	ProtocolName            string               `json:"protocolName,omitempty"`
+	Name                    string               `json:"name,omitempty"`
+	Callsigns               []string             `json:"callsigns,omitempty"`
+	Confidence              float64              `json:"confidence"`
+	IdentificationSource    string               `json:"identificationSource,omitempty"`
+	IdentificationVerified  bool                 `json:"identificationVerified"`
+	VerificationReason      string               `json:"verificationReason,omitempty"`
+	ReferenceDistanceMiles  *float64             `json:"referenceDistanceMiles,omitempty"`
+	CandidateDecoder        string               `json:"candidateDecoder,omitempty"`
+	DetectionStatus         string               `json:"detectionStatus,omitempty"`
+	DetectionEvidence       string               `json:"detectionEvidence,omitempty"`
+	DecoderReady            bool                 `json:"decoderReady"`
+	ModelSuggestion         *SignalIntelligence  `json:"modelSuggestion,omitempty"`
+	ModelSuggestionAt       *time.Time           `json:"modelSuggestionAt,omitempty"`
+	AnalysisEngine          string               `json:"analysisEngine,omitempty"`
+	AnalysisSummary         string               `json:"analysisSummary,omitempty"`
+	AnalysisEvidence        []string             `json:"analysisEvidence,omitempty"`
+	HourlyHits              [24]int              `json:"hourlyHits"`
+	ActivityTimeZone        string               `json:"activityTimeZone,omitempty"`
+	Location                *ObservationLocation `json:"location,omitempty"`
+	LastTranscript          string               `json:"lastTranscript,omitempty"`
+	JobIDs                  []string             `json:"jobIDs,omitempty"`
+	DeviceIDs               []string             `json:"deviceIDs,omitempty"`
 }
 
 type MapperJob struct {
-	ID        string         `json:"id"`
-	Name      string         `json:"name"`
-	Config    MapperConfig   `json:"config"`
-	State     string         `json:"state"`
-	LastError string         `json:"lastError,omitempty"`
-	Progress  MapperProgress `json:"progress"`
-	CreatedAt time.Time      `json:"createdAt"`
-	UpdatedAt time.Time      `json:"updatedAt"`
+	NativeIntent *mapperIntent  `json:"nativeIntent,omitempty"`
+	ID           string         `json:"id"`
+	Name         string         `json:"name"`
+	Config       MapperConfig   `json:"config"`
+	State        string         `json:"state"`
+	LastError    string         `json:"lastError,omitempty"`
+	Progress     MapperProgress `json:"progress"`
+	CreatedAt    time.Time      `json:"createdAt"`
+	UpdatedAt    time.Time      `json:"updatedAt"`
 }
 
 type MapperStatus struct {
-	Config           MapperConfig            `json:"config"`
-	LastUpload       *time.Time              `json:"lastUpload,omitempty"`
-	LastError        string                  `json:"lastError,omitempty"`
-	UploadedRows     int                     `json:"uploadedRows"`
-	VerifiedRecords  int                     `json:"verifiedRecords"`
-	AnalyzedRecords  int                     `json:"analyzedRecords"`
-	CandidateRecords int                     `json:"candidateRecords"`
-	Records          []MapperFrequencyRecord `json:"records"`
-	Jobs             []MapperJob             `json:"jobs"`
+	ObservationBytes      int64                   `json:"observationBytes"`
+	ObservationLimitBytes int64                   `json:"observationLimitBytes"`
+	TotalChecks           int                     `json:"totalChecks"`
+	TotalHits             int                     `json:"totalHits"`
+	TotalRecords          int                     `json:"totalRecords"`
+	Revision              uint64                  `json:"revision"`
+	RecoveryErrors        map[string]string       `json:"recoveryErrors,omitempty"`
+	Config                MapperConfig            `json:"config"`
+	LastUpload            *time.Time              `json:"lastUpload,omitempty"`
+	LastError             string                  `json:"lastError,omitempty"`
+	UploadedRows          int                     `json:"uploadedRows"`
+	VerifiedRecords       int                     `json:"verifiedRecords"`
+	AnalyzedRecords       int                     `json:"analyzedRecords"`
+	CandidateRecords      int                     `json:"candidateRecords"`
+	Records               []MapperFrequencyRecord `json:"records"`
+	Jobs                  []MapperJob             `json:"jobs"`
 }
 
 type MapperProgress struct {
-	Running            bool               `json:"running"`
-	Mode               string             `json:"mode,omitempty"`
-	CurrentFrequencyHz float64            `json:"currentFrequencyHz,omitempty"`
-	CurrentFrequencies []float64          `json:"currentFrequenciesHz,omitempty"`
-	CurrentLabel       string             `json:"currentLabel,omitempty"`
-	CurrentIndex       int                `json:"currentIndex"`
-	TotalTargets       int                `json:"totalTargets"`
-	CurrentBatch       int                `json:"currentBatch"`
-	TotalBatches       int                `json:"totalBatches"`
-	MonitoredChannels  int                `json:"monitoredChannels"`
-	ChecksCompleted    int64              `json:"checksCompleted"`
-	PassesCompleted    int                `json:"passesCompleted"`
-	PassStartedAt      *time.Time         `json:"passStartedAt,omitempty"`
-	EstimatedPassEndAt *time.Time         `json:"estimatedPassEndAt,omitempty"`
-	StartedAt          *time.Time         `json:"startedAt,omitempty"`
-	StoppedAt          *time.Time         `json:"stoppedAt,omitempty"`
-	TargetStartedAt    *time.Time         `json:"targetStartedAt,omitempty"`
-	TargetEndsAt       *time.Time         `json:"targetEndsAt,omitempty"`
-	PhaseEndsAt        *time.Time         `json:"phaseEndsAt,omitempty"`
-	LastCheckAt        *time.Time         `json:"lastCheckAt,omitempty"`
-	LastActivityAt     *time.Time         `json:"lastActivityAt,omitempty"`
-	Tuning             MapperTuningStatus `json:"tuning"`
+	HostRevisitSeconds      *float64             `json:"hostRevisitSeconds,omitempty"`
+	CaptureCoverage         *mapperCaptureStatus `json:"captureCoverage,omitempty"`
+	LastObservationSequence uint64               `json:"lastObservationSequence,omitempty"`
+	Running                 bool                 `json:"running"`
+	Mode                    string               `json:"mode,omitempty"`
+	CurrentFrequencyHz      float64              `json:"currentFrequencyHz,omitempty"`
+	CurrentFrequencies      []float64            `json:"currentFrequenciesHz,omitempty"`
+	CurrentLabel            string               `json:"currentLabel,omitempty"`
+	CurrentIndex            int                  `json:"currentIndex"`
+	TotalTargets            int                  `json:"totalTargets"`
+	CurrentBatch            int                  `json:"currentBatch"`
+	TotalBatches            int                  `json:"totalBatches"`
+	MonitoredChannels       int                  `json:"monitoredChannels"`
+	ChecksCompleted         int64                `json:"checksCompleted"`
+	PassesCompleted         int                  `json:"passesCompleted"`
+	PassStartedAt           *time.Time           `json:"passStartedAt,omitempty"`
+	EstimatedPassEndAt      *time.Time           `json:"estimatedPassEndAt,omitempty"`
+	StartedAt               *time.Time           `json:"startedAt,omitempty"`
+	StoppedAt               *time.Time           `json:"stoppedAt,omitempty"`
+	TargetStartedAt         *time.Time           `json:"targetStartedAt,omitempty"`
+	TargetEndsAt            *time.Time           `json:"targetEndsAt,omitempty"`
+	PhaseEndsAt             *time.Time           `json:"phaseEndsAt,omitempty"`
+	LastCheckAt             *time.Time           `json:"lastCheckAt,omitempty"`
+	LastActivityAt          *time.Time           `json:"lastActivityAt,omitempty"`
+	Tuning                  MapperTuningStatus   `json:"tuning"`
 }
 
 // MapperTuningStatus exposes the settings that Auto actually selected. This
@@ -180,60 +205,122 @@ type MapperExportResult struct {
 }
 
 type MapperManager struct {
-	persistMu    sync.Mutex
-	mu           sync.RWMutex
-	path         string
-	config       MapperConfig
-	lastUpload   *time.Time
-	lastError    string
-	uploadedRows int
-	lastSeen     map[string]time.Time
-	records      map[string]MapperFrequencyRecord
-	recordsPath  string
-	events       *EventStore
-	client       *http.Client
-	progress     MapperProgress
-	sessionID    uint64
-	jobsPath     string
-	jobs         map[string]MapperJob
-	jobSessions  map[string]uint64
-	lastArchived map[string]time.Time
+	observationSequence   uint64
+	observationBytes      int64
+	observationLimitBytes int64
+	observationsPath      string
+	recordsRevision       uint64
+	persistedRevision     uint64
+	recordCache           *mapperRecordCache
+	loadErrors            map[string]string
+	persistMu             sync.Mutex
+	jobsPersistMu         sync.Mutex
+	mu                    sync.RWMutex
+	path                  string
+	config                MapperConfig
+	lastUpload            *time.Time
+	lastError             string
+	uploadedRows          int
+	lastSeen              map[string]time.Time
+	records               map[string]MapperFrequencyRecord
+	recordsPath           string
+	events                *EventStore
+	client                *http.Client
+	progress              MapperProgress
+	sessionID             uint64
+	jobsPath              string
+	jobs                  map[string]MapperJob
+	jobSessions           map[string]uint64
+	lastArchived          map[string]time.Time
 }
 
 func NewMapperManager(dataDirectory string, events *EventStore) *MapperManager {
 	m := &MapperManager{path: filepath.Join(dataDirectory, "Data", "mapper.json"), recordsPath: filepath.Join(dataDirectory, "Data", "mapper-records.json"), jobsPath: filepath.Join(dataDirectory, "Data", "mapper-jobs.json"), events: events, client: &http.Client{Timeout: 12 * time.Second}, lastSeen: make(map[string]time.Time), records: make(map[string]MapperFrequencyRecord), jobs: make(map[string]MapperJob), jobSessions: make(map[string]uint64), lastArchived: make(map[string]time.Time)}
+	m.loadErrors = make(map[string]string)
+	m.recordsRevision = 1
 	configLoaded := false
 	if data, err := os.ReadFile(m.path); err == nil {
-		configLoaded = json.Unmarshal(data, &m.config) == nil
+		var config MapperConfig
+		loadErr := json.Unmarshal(data, &config)
+		if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+			loadErr = errors.New("null Mapper configuration")
+		}
+		configLoaded = loadErr == nil
+		if loadErr != nil {
+			m.loadErrors[m.path] = loadErr.Error()
+		} else {
+			m.config = config
+		}
 		var rawConfig map[string]json.RawMessage
 		if json.Unmarshal(data, &rawConfig) == nil {
 			if _, exists := rawConfig["uploadVerifiedOnly"]; !exists {
 				m.config.UploadVerifiedOnly = true
 			}
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		m.loadErrors[m.path] = err.Error()
 	}
 	if !configLoaded {
 		m.config.UploadVerifiedOnly = true
 	}
 	if data, err := os.ReadFile(m.recordsPath); err == nil {
-		_ = json.Unmarshal(data, &m.records)
+		var records map[string]MapperFrequencyRecord
+		if err = json.Unmarshal(data, &records); err != nil || records == nil {
+			m.loadErrors[m.recordsPath] = fmt.Sprintf("invalid Mapper results snapshot: %v", err)
+		} else {
+			for key, record := range records {
+				legacy := SignalIntelligence{Engine: record.AnalysisEngine, Summary: record.AnalysisSummary, Evidence: record.AnalysisEvidence}
+				if isModelSuggestion(legacy) {
+					if record.ModelSuggestion == nil {
+						record.ModelSuggestion = &legacy
+					}
+					record.AnalysisEngine, record.AnalysisSummary, record.AnalysisEvidence = "", "", nil
+					records[key] = record
+				}
+			}
+			m.records = records
+			m.persistedRevision = m.recordsRevision
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		m.loadErrors[m.recordsPath] = err.Error()
 	}
 	if data, err := os.ReadFile(m.jobsPath); err == nil {
-		_ = json.Unmarshal(data, &m.jobs)
+		var jobs map[string]MapperJob
+		if err = json.Unmarshal(data, &jobs); err != nil || jobs == nil {
+			m.loadErrors[m.jobsPath] = fmt.Sprintf("invalid Mapper jobs snapshot: %v", err)
+		} else {
+			m.jobs = jobs
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		m.loadErrors[m.jobsPath] = err.Error()
+	}
+	if len(m.loadErrors) > 0 {
+		m.lastError = "Mapper recovery required: original snapshots preserved; repair storage or restore a checked backup, then restart"
 	}
 	for id, job := range m.jobs {
+		if job.State == "running" || job.State == "starting" || job.State == "stopping" {
+			job.LastError = "Interrupted by restart; saved captures are preserved. Start manually to begin the configured workflow."
+		}
 		job.State = "idle"
+		if job.NativeIntent != nil && job.NativeIntent.State == mapperIntentManual {
+			job.State = "paused"
+			job.LastError = "Manual takeover interrupted by restart. Start this plan to resume."
+		}
 		job.Progress.Running = false
 		job.Config.Secret = ""
 		m.jobs[id] = job
 	}
+	m.initializeObservationSchema(dataDirectory)
 	if pruneLegacyMapperFalsePositives(m.records) > 0 {
+		m.recordsRevision++
 		m.persistRecords()
 	}
 	if pruneInvalidMapperDecoderBanners(m.records) > 0 {
+		m.recordsRevision++
 		m.persistRecords()
 	}
 	if reconcileMapperDecoderFrames(m.records, events) > 0 {
+		m.recordsRevision++
 		m.persistRecords()
 	}
 	if m.config.Mode == "" {
@@ -253,39 +340,34 @@ func reconcileMapperDecoderFrames(records map[string]MapperFrequencyRecord, even
 	if events == nil {
 		return 0
 	}
-	updated := 0
+	original := map[string]MapperFrequencyRecord{}
 	for _, event := range events.exploreSnapshot() {
-		messages := validDecoderMessages(event.DecoderMessages)
-		if len(messages) == 0 {
-			continue
-		}
-		key := fmt.Sprintf("%.0f", event.FrequencyHz)
+		key := mapperEvidenceKey(event.FrequencyHz, event.MapperRecordKey)
 		record, exists := records[key]
 		if !exists {
 			continue
 		}
-		decoderID := canonicalDecoderID(event.RequestedDecoder)
-		if decoderID == "" {
-			decoderID = canonicalDecoderID(record.CandidateDecoder)
+		messages := validDecoderMessages(event.DecoderMessages)
+		before := record
+		suggestionUpdated := setRecordModelSuggestion(&record, event.ModelSuggestion, event.ModelSuggestionAt)
+		if len(messages) == 0 && !suggestionUpdated {
+			continue
 		}
-		record.CandidateDecoder = decoderID
-		record.DetectionStatus = "confirmed"
-		record.DecoderReady = true
-		record.ProtocolName = messages[0].Protocol
-		if strings.TrimSpace(record.Name) == "" || strings.Contains(strings.ToLower(record.Name), "candidate") {
-			record.Name = firstNonEmpty(messages[0].Protocol, decoderID)
+		if _, saved := original[key]; !saved {
+			original[key] = before
 		}
-		record.Confidence = math.Max(record.Confidence, messages[0].Confidence)
-		evidence := make([]string, 0, len(messages))
-		for _, message := range messages {
-			evidence = append(evidence, message.Summary)
-			record.Callsigns = mergeUniqueStrings(record.Callsigns, message.Callsigns)
+		if len(messages) == 0 {
+			records[key] = record
+			continue
 		}
-		record.DetectionEvidence = strings.Join(evidence, " · ")
-		record.IdentificationVerified = true
-		record.VerificationReason = "Valid " + firstNonEmpty(messages[0].Protocol, decoderID) + " decoder output"
+		applyMapperDecodedMessages(&record, event.RequestedDecoder, messages)
 		records[key] = record
-		updated++
+	}
+	updated := 0
+	for key, record := range original {
+		if !reflect.DeepEqual(record, records[key]) {
+			updated++
+		}
 	}
 	return updated
 }
@@ -302,6 +384,9 @@ func pruneInvalidMapperDecoderBanners(records map[string]MapperFrequencyRecord) 
 		record.DetectionStatus, record.DetectionEvidence = "candidate", ""
 		if strings.HasPrefix(record.VerificationReason, "Valid ") {
 			record.IdentificationVerified, record.VerificationReason, record.ReferenceDistanceMiles = false, "", nil
+			if strings.HasPrefix(record.IdentificationSource, "Decoder · ") {
+				record.IdentificationSource = ""
+			}
 		}
 		records[key], updated = record, updated+1
 	}
@@ -323,58 +408,39 @@ func pruneLegacyMapperFalsePositives(records map[string]MapperFrequencyRecord) i
 	return removed
 }
 
-func (m *MapperManager) Status() MapperStatus {
+func (m *MapperManager) recoveryError() error {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	records := make([]MapperFrequencyRecord, 0, len(m.records))
-	for _, record := range m.records {
-		records = append(records, record)
+	if len(m.loadErrors) != 0 {
+		return errors.New("Mapper recovery required; snapshots preserved. Repair storage or restore a checked backup, then restart.")
 	}
-	verifiedRecords, analyzedRecords, candidateRecords := 0, 0, 0
-	for _, record := range records {
-		if mapperRecordFullyIdentified(record) {
-			verifiedRecords++
-		}
-		if strings.TrimSpace(record.AnalysisSummary) != "" {
-			analyzedRecords++
-		}
-		if strings.TrimSpace(record.Name) != "" || strings.TrimSpace(record.ProtocolName) != "" || strings.TrimSpace(record.CandidateDecoder) != "" {
-			candidateRecords++
-		}
+	return nil
+}
+
+func (m *MapperManager) Status(includeRecords ...bool) MapperStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c := m.recordCacheLocked()
+	recovery := map[string]string{}
+	for p, e := range m.loadErrors {
+		recovery[p] = e
 	}
-	// Keep the bounded UI response useful on very large sweeps. Previously the
-	// highest 5,000 frequencies won, silently hiding every verified lower-band
-	// result and making the counter read zero.
-	sort.Slice(records, func(i, j int) bool {
-		iv, jv := mapperRecordFullyIdentified(records[i]), mapperRecordFullyIdentified(records[j])
-		if iv != jv {
-			return iv
-		}
-		ih, jh := records[i].Hits > 0, records[j].Hits > 0
-		if ih != jh {
-			return ih
-		}
-		ia, ja := strings.TrimSpace(records[i].AnalysisSummary) != "", strings.TrimSpace(records[j].AnalysisSummary) != ""
-		if ia != ja {
-			return ia
-		}
-		return records[i].LastSeen.After(records[j].LastSeen)
-	})
-	if len(records) > 5000 {
-		records = records[:5000]
+	status := MapperStatus{ObservationBytes: m.observationBytes, ObservationLimitBytes: m.observationLimitBytes, RecoveryErrors: recovery, Config: m.config, LastUpload: m.lastUpload, LastError: m.lastError, UploadedRows: m.uploadedRows, VerifiedRecords: c.verified, AnalyzedRecords: c.analyzed, CandidateRecords: c.candidates, TotalChecks: c.checks, TotalHits: c.hits, TotalRecords: len(c.frequency), Revision: c.revision, Records: []MapperFrequencyRecord{}}
+	if len(includeRecords) == 0 || includeRecords[0] {
+		status.Records = append([]MapperFrequencyRecord(nil), c.legacy...)
+		sort.Slice(status.Records, func(i, j int) bool { return status.Records[i].FrequencyHz < status.Records[j].FrequencyHz })
 	}
-	sort.Slice(records, func(i, j int) bool { return records[i].FrequencyHz < records[j].FrequencyHz })
-	jobs := make([]MapperJob, 0, len(m.jobs))
 	for _, job := range m.jobs {
-		jobs = append(jobs, job)
+		status.Jobs = append(status.Jobs, job)
 	}
-	sort.Slice(jobs, func(i, j int) bool {
-		if jobs[i].State != jobs[j].State {
-			return jobs[i].State == "running"
+	sort.Slice(status.Jobs, func(i, j int) bool {
+		a, b := status.Jobs[i], status.Jobs[j]
+		if a.State != b.State {
+			return a.State == "running"
 		}
-		return jobs[i].CreatedAt.Before(jobs[j].CreatedAt)
+		return a.CreatedAt.Before(b.CreatedAt)
 	})
-	return MapperStatus{Config: m.config, LastUpload: m.lastUpload, LastError: m.lastError, UploadedRows: m.uploadedRows, VerifiedRecords: verifiedRecords, AnalyzedRecords: analyzedRecords, CandidateRecords: candidateRecords, Records: records, Jobs: jobs}
+	return status
 }
 
 func (m *MapperManager) Progress() MapperProgress {
@@ -469,11 +535,16 @@ func validateMapperScanConfig(config MapperConfig) (MapperConfig, error) {
 	if strings.TrimSpace(config.DeviceID) == "" {
 		return config, errors.New("choose a receiver for this Mapper job")
 	}
+	if len(config.Ranges) != 0 {
+		config.StartHz = config.Ranges[0].StartHz
+		config.EndHz = config.Ranges[0].EndHz
+		config.StepHz = config.Ranges[0].StepHz
+	}
 	if config.Mode != "decipher" || config.ScheduleEnabled {
 		if !isFinitePositive(config.StartHz) || !isFinitePositive(config.EndHz) || config.EndHz < config.StartHz {
 			return config, errors.New("enter a valid discovery frequency range")
 		}
-		if config.StepHz <= 0 {
+		if !isFinitePositive(config.StepHz) {
 			return config, errors.New("discovery step must be greater than zero")
 		}
 		if config.DwellMilliseconds < 100 || int64(config.DwellMilliseconds) > 7*24*60*60*1000 {
@@ -571,7 +642,7 @@ func validateMapperScanConfig(config MapperConfig) (MapperConfig, error) {
 			config.LocationPrecision = "approximate"
 		}
 	}
-	return config, nil
+	return validateMapperPlan(config)
 }
 
 func (m *MapperManager) UpdateJobTuning(id string, sessionID uint64, status MapperTuningStatus) {
@@ -595,6 +666,9 @@ func defaultMapperConcurrentChannels(mode string) int {
 }
 
 func (m *MapperManager) SaveJob(job MapperJob) (MapperJob, error) {
+	if err := m.recoveryError(); err != nil {
+		return MapperJob{}, err
+	}
 	config, err := validateMapperScanConfig(job.Config)
 	if err != nil {
 		return MapperJob{}, err
@@ -617,8 +691,8 @@ func (m *MapperManager) SaveJob(job MapperJob) (MapperJob, error) {
 	}
 	job.Config = config
 	job.UpdatedAt = now
-	m.persistMu.Lock()
-	defer m.persistMu.Unlock()
+	m.jobsPersistMu.Lock()
+	defer m.jobsPersistMu.Unlock()
 	m.mu.Lock()
 	if existing, exists := m.jobs[job.ID]; exists {
 		if existing.State == "running" {
@@ -627,6 +701,7 @@ func (m *MapperManager) SaveJob(job MapperJob) (MapperJob, error) {
 		}
 		job.CreatedAt = existing.CreatedAt
 	}
+	job.NativeIntent = nil
 	job.State = "idle"
 	job.LastError = ""
 	job.Progress = MapperProgress{Mode: config.Mode, CurrentIndex: -1}
@@ -645,8 +720,11 @@ func (m *MapperManager) SaveJob(job MapperJob) (MapperJob, error) {
 }
 
 func (m *MapperManager) DeleteJob(id string) error {
-	m.persistMu.Lock()
-	defer m.persistMu.Unlock()
+	if err := m.recoveryError(); err != nil {
+		return err
+	}
+	m.jobsPersistMu.Lock()
+	defer m.jobsPersistMu.Unlock()
 	m.mu.Lock()
 	job, exists := m.jobs[id]
 	if !exists {
@@ -800,6 +878,9 @@ func (m *MapperManager) EndJobSession(id string, sessionID uint64) {
 	if m.jobSessions[id] == sessionID {
 		job := m.jobs[id]
 		job.State = "idle"
+		if job.NativeIntent != nil && job.NativeIntent.State == mapperIntentManual {
+			job.State = "paused"
+		}
 		job.Progress.Running = false
 		job.Progress.StoppedAt = &now
 		job.Progress.TargetEndsAt = nil
@@ -878,6 +959,9 @@ func (m *MapperManager) EndSession(sessionID uint64) {
 }
 
 func (m *MapperManager) Update(config MapperConfig) (MapperStatus, error) {
+	if err := m.recoveryError(); err != nil {
+		return m.Status(), err
+	}
 	config.WebhookURL = strings.TrimSpace(config.WebhookURL)
 	config.SheetURL = strings.TrimSpace(config.SheetURL)
 	config.Contributor = strings.TrimSpace(config.Contributor)
@@ -954,11 +1038,16 @@ func (m *MapperManager) Update(config MapperConfig) (MapperStatus, error) {
 		return MapperStatus{}, errors.New("add a webhook URL before enabling automatic upload")
 	}
 	m.mu.Lock()
-	m.config = config
-	m.lastError = ""
-	data, _ := json.MarshalIndent(config, "", "  ")
-	_ = os.MkdirAll(filepath.Dir(m.path), 0o700)
-	err := os.WriteFile(m.path, data, 0o600)
+	data, err := json.MarshalIndent(config, "", "  ")
+	if err == nil {
+		err = writeBytesAtomic(m.path, data)
+	}
+	if err == nil {
+		m.config = config
+		if len(m.loadErrors) == 0 {
+			m.lastError = ""
+		}
+	}
 	m.mu.Unlock()
 	return m.Status(), err
 }
@@ -974,16 +1063,72 @@ func (m *MapperManager) Observe(frequencyHz float64, active bool, signalDBFS, no
 }
 
 func (m *MapperManager) ObserveJob(jobID, deviceID string, config MapperConfig, frequencyHz float64, active bool, signalDBFS, noiseDBFS float64, modulation, protocol, name, transcript string) {
-	key := fmt.Sprintf("%.0f", frequencyHz)
-	now := time.Now()
+	m.observeMapperChannel(jobID, deviceID, config, frequencyHz, active, signalDBFS, noiseDBFS, modulation, protocol, name, transcript, nil, 0)
+}
+
+func (m *MapperManager) observeMapperChannel(jobID, deviceID string, config MapperConfig, frequencyHz float64, active bool, signalDBFS, noiseDBFS float64, modulation, protocol, name, transcript string, capture *CaptureInterval, bandwidthHz float64) bool {
+	ob := newMapperObservation(jobID, deviceID, config, frequencyHz, active, signalDBFS, noiseDBFS, modulation, protocol, name, transcript, capture, bandwidthHz)
+	return m.saveMapperObservations([]MapperObservation{ob}) == 1
+}
+
+func newMapperObservation(jobID, deviceID string, config MapperConfig, frequencyHz float64, active bool, signalDBFS, noiseDBFS float64, modulation, protocol, name, transcript string, capture *CaptureInterval, bandwidthHz float64) MapperObservation {
+	key := mapperScopeKey(frequencyHz, config)
+	ob := MapperObservation{SchemaVersion: 2, RecordID: key, JobID: jobID, DeviceID: deviceID, Config: config, FrequencyHz: frequencyHz, Active: active, SignalDBFS: signalDBFS, NoiseDBFS: noiseDBFS, Modulation: modulation, Protocol: protocol, Name: name, Transcript: transcript}
+	if capture != nil {
+		ob.CaptureID = capture.ID
+		ob.BandwidthHz = bandwidthHz
+		ob.SampleCount = capture.Coverage.SampleCount
+	}
+	ob.Config = MapperConfig{Mode: config.Mode, SystemID: config.SystemID, SiteID: config.SiteID}
+	if l := observationLocation(config); l != nil {
+		ob.Config.IncludeLocation = true
+		ob.Config.Latitude = ptr(l.Latitude)
+		ob.Config.Longitude = ptr(l.Longitude)
+		ob.Config.LocationLabel = l.Label
+		ob.Config.LocationPrecision = l.Precision
+	}
+	return ob
+}
+
+func (m *MapperManager) saveMapperObservations(observations []MapperObservation) int {
 	m.mu.Lock()
-	if jobID == "" {
+	defer m.mu.Unlock()
+	if len(m.loadErrors) > 0 {
+		return 0
+	}
+	for index := range observations {
+		observations[index].At = time.Now()
+	}
+	saved, err := m.appendObservationsLocked(observations)
+	for _, ob := range observations[:saved] {
+		m.applyObservationLocked(ob)
+	}
+	if err != nil {
+		m.lastError = "save raw observation: " + err.Error()
+		m.loadErrors[m.observationsPath] = m.lastError
+	}
+	return saved
+}
+func (m *MapperManager) applyObservationLocked(ob MapperObservation) {
+	key, now, jobID, deviceID, config := ob.RecordID, ob.At, ob.JobID, ob.DeviceID, ob.Config
+	frequencyHz, active, signalDBFS, noiseDBFS := ob.FrequencyHz, ob.Active, ob.SignalDBFS, ob.NoiseDBFS
+	modulation, protocol, name, transcript := ob.Modulation, ob.Protocol, ob.Name, ob.Transcript
+	if legacy, ok := m.records[key]; ok && legacy.ScopeVersion == 0 && legacy.Location != nil && observationLocation(config) == nil {
+		preserved := key + "@legacy"
+		if _, ok = m.records[preserved]; !ok {
+			m.records[preserved] = legacy
+		}
+		delete(m.records, key)
+	}
+	if jobID == "" && ob.Sequence > m.progress.LastObservationSequence {
+		m.progress.LastObservationSequence = ob.Sequence
 		m.progress.ChecksCompleted++
 		m.progress.LastCheckAt = &now
 		if active {
 			m.progress.LastActivityAt = &now
 		}
-	} else if job, ok := m.jobs[jobID]; ok {
+	} else if job, ok := m.jobs[jobID]; ok && ob.Sequence > job.Progress.LastObservationSequence {
+		job.Progress.LastObservationSequence = ob.Sequence
 		job.Progress.ChecksCompleted++
 		job.Progress.LastCheckAt = &now
 		if active {
@@ -993,18 +1138,25 @@ func (m *MapperManager) ObserveJob(jobID, deviceID string, config MapperConfig, 
 	}
 	record, exists := m.records[key]
 	if !exists {
-		record = MapperFrequencyRecord{FrequencyHz: frequencyHz, FirstCheckedAt: now, StrongestDBFS: -200}
+		record = MapperFrequencyRecord{ScopeVersion: 2, ScopeSystem: config.SystemID, ScopeSite: config.SiteID, ID: key, FrequencyHz: frequencyHz, FirstCheckedAt: now, StrongestDBFS: -200}
 	}
 	if record.FirstCheckedAt.IsZero() {
 		record.FirstCheckedAt = now
 	}
 	record.LastCheckedAt = now
+	record.LastObservationSequence = ob.Sequence
 	record.Checks++
+	record.HourlyChecks[now.UTC().Hour()]++
 	identifyObservation := strings.EqualFold(config.Mode, "decipher")
 	if identifyObservation {
 		record.IdentifyChecks++
 	} else {
 		record.DiscoveryChecks++
+	}
+	record.JobIDs = mergeUniqueStrings(record.JobIDs, []string{jobID})
+	record.DeviceIDs = mergeUniqueStrings(record.DeviceIDs, []string{deviceID})
+	if record.ScopeVersion == 2 {
+		record.Location = observationLocation(config)
 	}
 	if active {
 		if record.FirstSeen.IsZero() {
@@ -1017,27 +1169,36 @@ func (m *MapperManager) ObserveJob(jobID, deviceID string, config MapperConfig, 
 			record.DiscoveryHits++
 		}
 		record.LastSeen = now
-		record.HourlyHits[now.Hour()]++
-		record.ActivityTimeZone = now.Location().String()
+		if record.ScopeVersion == 2 {
+			record.HourlyHits[now.UTC().Hour()]++
+			record.ActivityTimeZone = "UTC"
+		} else {
+			record.HourlyHits[now.Hour()]++
+			record.ActivityTimeZone = now.Location().String()
+		}
 		if signalDBFS > record.StrongestDBFS {
 			record.StrongestDBFS = signalDBFS
 		}
 		record.NoiseDBFS = noiseDBFS
-		if modulation != "" {
-			record.Modulation = modulation
-		}
-		if protocol != "" {
-			record.ProtocolName = protocol
-		}
-		if name != "" {
-			record.Name = name
+		// Raw detections are measurements and provisional labels. A valid
+		// decode supplies the record identity while later hits still count.
+		if !mapperRecordDecoderConfirmed(record) {
+			if modulation != "" {
+				record.Modulation = modulation
+			}
+			if protocol != "" {
+				record.ProtocolName = protocol
+			}
+			if name != "" {
+				record.Name = name
+			}
+			record.Confidence = math.Max(record.Confidence, .72)
 		}
 		if transcript != "" {
 			record.LastTranscript = transcript
 		}
 		record.JobIDs = mergeUniqueStrings(record.JobIDs, []string{jobID})
 		record.DeviceIDs = mergeUniqueStrings(record.DeviceIDs, []string{deviceID})
-		record.Confidence = math.Max(record.Confidence, .72)
 		if location := observationLocation(config); location != nil {
 			record.Location = location
 		}
@@ -1046,15 +1207,15 @@ func (m *MapperManager) ObserveJob(jobID, deviceID string, config MapperConfig, 
 		record.Occupancy = float64(record.Hits) / float64(record.Checks)
 	}
 	m.records[key] = record
-	m.mu.Unlock()
+	m.recordsRevision++
 }
 
 func (m *MapperManager) SetIdentification(frequencyHz float64, source string, confidence float64) {
 	m.SetIdentificationEvidence(frequencyHz, source, confidence, false, "", nil)
 }
 
-func (m *MapperManager) SetIdentificationEvidence(frequencyHz float64, source string, confidence float64, verified bool, reason string, distanceMiles *float64) {
-	key := fmt.Sprintf("%.0f", frequencyHz)
+func (m *MapperManager) SetIdentificationEvidence(frequencyHz float64, source string, confidence float64, verified bool, reason string, distanceMiles *float64, recordKeys ...string) {
+	key := mapperEvidenceKey(frequencyHz, recordKeys...)
 	source = strings.TrimSpace(source)
 	reason = strings.TrimSpace(reason)
 	// Verification is deliberately fail-closed. Band plans, local model output,
@@ -1072,7 +1233,7 @@ func (m *MapperManager) SetIdentificationEvidence(frequencyHz float64, source st
 	if exists {
 		// Keep authoritative provenance attached to verified findings. A later
 		// band/model guess must not inherit the old verification badge.
-		if record.IdentificationVerified && !verified {
+		if mapperRecordDecoderConfirmed(record) || (record.IdentificationVerified && !verified) {
 			m.mu.Unlock()
 			return
 		}
@@ -1087,6 +1248,7 @@ func (m *MapperManager) SetIdentificationEvidence(frequencyHz float64, source st
 			}
 		}
 		m.records[key] = record
+		m.recordsRevision++
 	}
 	m.mu.Unlock()
 }
@@ -1098,27 +1260,28 @@ func mapperAuthoritativeReference(source, reason string) bool {
 		(strings.Contains(lowerReason, "match") || strings.Contains(lowerReason, "reference"))
 }
 
-func (m *MapperManager) SetDecoderEvidence(frequencyHz float64, decoderID, status, evidence string, ready bool) {
-	key := fmt.Sprintf("%.0f", frequencyHz)
+func (m *MapperManager) SetDecoderEvidence(frequencyHz float64, decoderID, status, evidence string, ready bool, recordKeys ...string) {
+	key := mapperEvidenceKey(frequencyHz, recordKeys...)
 	m.mu.Lock()
 	record, exists := m.records[key]
 	if exists {
 		// A model or band heuristic may nominate a decoder, but it must never
 		// overwrite a decoder-confirmed frame that arrived earlier.
 		incomingStatus := strings.TrimSpace(status)
-		if record.DetectionStatus != "confirmed" || incomingStatus == "confirmed" {
+		if !mapperRecordDecoderConfirmed(record) && (record.DetectionStatus != "confirmed" || incomingStatus == "confirmed") {
 			record.CandidateDecoder = canonicalDecoderID(decoderID)
 			record.DetectionStatus = incomingStatus
 			record.DetectionEvidence = strings.TrimSpace(evidence)
+			record.DecoderReady = ready
+			m.records[key] = record
+			m.recordsRevision++
 		}
-		record.DecoderReady = ready
-		m.records[key] = record
 	}
 	m.mu.Unlock()
 }
 
-func (m *MapperManager) SetSignalIntelligence(frequencyHz float64, analysis SignalIntelligence) {
-	key := fmt.Sprintf("%.0f", frequencyHz)
+func (m *MapperManager) SetSignalIntelligence(frequencyHz float64, analysis SignalIntelligence, recordKeys ...string) {
+	key := mapperEvidenceKey(frequencyHz, recordKeys...)
 	m.mu.Lock()
 	record, exists := m.records[key]
 	if exists {
@@ -1135,7 +1298,8 @@ func (m *MapperManager) SetSignalIntelligence(frequencyHz float64, analysis Sign
 		provisionalDecoder := record.DetectionStatus == "candidate" &&
 			!record.IdentificationVerified &&
 			strings.Contains(strings.ToLower(record.ProtocolName), "candidate")
-		if analysis.Modulation != "" && analysis.Modulation != "UNKNOWN" &&
+		confirmed := mapperRecordDecoderConfirmed(record)
+		if !confirmed && analysis.Modulation != "" && analysis.Modulation != "UNKNOWN" &&
 			(knownMode == "" || knownMode == "AUTO" || knownMode == "UNKNOWN" || provisionalDecoder) {
 			record.Modulation = analysis.Modulation
 		}
@@ -1143,51 +1307,93 @@ func (m *MapperManager) SetSignalIntelligence(frequencyHz float64, analysis Sign
 			record.ProtocolName = ""
 			record.Name = "Unclassified " + strings.ToLower(analysis.Modulation) + " signal"
 		}
-		record.Confidence = math.Max(record.Confidence, analysis.Confidence)
+		if !confirmed {
+			record.Confidence = math.Max(record.Confidence, analysis.Confidence)
+		}
 		record.Callsigns = mergeUniqueStrings(record.Callsigns, analysis.Callsigns)
 		m.records[key] = record
+		m.recordsRevision++
 	}
 	m.mu.Unlock()
 }
 
-func (m *MapperManager) SetDecodedMessages(frequencyHz float64, decoderID string, messages []DecoderMessage) {
+func (m *MapperManager) setModelSuggestion(frequencyHz float64, suggestion SignalIntelligence, at time.Time, recordKey string) {
+	key := mapperEvidenceKey(frequencyHz, recordKey)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if record, exists := m.records[key]; exists && setRecordModelSuggestion(&record, &suggestion, &at) {
+		m.records[key] = record
+		m.recordsRevision++
+	}
+}
+
+func setRecordModelSuggestion(record *MapperFrequencyRecord, suggestion *SignalIntelligence, at *time.Time) bool {
+	if suggestion == nil || at == nil || (record.ModelSuggestionAt != nil && !at.After(*record.ModelSuggestionAt)) {
+		return false
+	}
+	record.ModelSuggestion, record.ModelSuggestionAt = suggestion, at
+	return true
+}
+
+func (m *MapperManager) SetDecodedMessages(frequencyHz float64, decoderID string, messages []DecoderMessage, recordKeys ...string) {
 	messages = validDecoderMessages(messages)
 	if len(messages) == 0 {
 		return
 	}
-	key := fmt.Sprintf("%.0f", frequencyHz)
+	key := mapperEvidenceKey(frequencyHz, recordKeys...)
 	m.mu.Lock()
 	record, exists := m.records[key]
 	if exists {
-		record.CandidateDecoder = canonicalDecoderID(decoderID)
-		record.DetectionStatus = "confirmed"
-		record.DecoderReady = true
-		record.ProtocolName = messages[0].Protocol
-		if strings.TrimSpace(record.Name) == "" {
-			record.Name = firstNonEmpty(messages[0].Protocol, canonicalDecoderID(decoderID))
-		}
-		record.Confidence = math.Max(record.Confidence, messages[0].Confidence)
-		evidence := make([]string, 0, len(messages))
-		for _, message := range messages {
-			evidence = append(evidence, message.Summary)
-			record.Callsigns = mergeUniqueStrings(record.Callsigns, message.Callsigns)
-		}
-		record.DetectionEvidence = strings.Join(evidence, " · ")
-		record.IdentificationVerified = true
-		record.VerificationReason = "Valid " + firstNonEmpty(messages[0].Protocol, canonicalDecoderID(decoderID)) + " decoder output"
+		applyMapperDecodedMessages(&record, decoderID, messages)
 		m.records[key] = record
+		m.recordsRevision++
 	}
 	m.mu.Unlock()
 }
 
-func (m *MapperManager) SetTranscript(frequencyHz float64, transcript string) {
-	key := fmt.Sprintf("%.0f", frequencyHz)
+func mapperRecordDecoderConfirmed(record MapperFrequencyRecord) bool {
+	return record.DetectionStatus == "confirmed" && record.IdentificationVerified
+}
+
+func applyMapperDecodedMessages(record *MapperFrequencyRecord, decoderID string, messages []DecoderMessage) {
+	first := messages[0]
+	decoderID = firstNonEmpty(canonicalDecoderID(first.DecoderID), canonicalDecoderID(decoderID))
+	if decoderID == "" && mapperRecordDecoderConfirmed(*record) && record.ProtocolName == first.Protocol {
+		decoderID = canonicalDecoderID(record.CandidateDecoder)
+	}
+	name := strings.TrimSpace(record.Name)
+	referenceName := record.IdentificationVerified && mapperAuthoritativeReference(record.IdentificationSource, record.VerificationReason)
+	if name == "" || (!referenceName && (strings.EqualFold(name, record.ProtocolName) ||
+		strings.Contains(strings.ToLower(name), "candidate") ||
+		strings.Contains(strings.ToLower(record.ProtocolName), "candidate"))) {
+		record.Name = strings.TrimSpace(first.Protocol)
+	}
+	record.CandidateDecoder = decoderID
+	record.DetectionStatus = "confirmed"
+	record.DecoderReady = true
+	record.ProtocolName = strings.TrimSpace(first.Protocol)
+	record.Confidence = math.Max(record.Confidence, first.Confidence)
+	evidence := make([]string, 0, len(messages))
+	for _, message := range messages {
+		evidence = append(evidence, firstNonEmpty(message.Summary, message.RawText))
+		record.Callsigns = mergeUniqueStrings(record.Callsigns, message.Callsigns)
+	}
+	record.DetectionEvidence = strings.Join(evidence, " · ")
+	record.IdentificationSource = "Decoder · " + firstNonEmpty(decoderID, record.ProtocolName)
+	record.IdentificationVerified = true
+	record.VerificationReason = "Valid " + record.ProtocolName + " decoder output"
+	record.ReferenceDistanceMiles = nil
+}
+
+func (m *MapperManager) SetTranscript(frequencyHz float64, transcript string, recordKeys ...string) {
+	key := mapperEvidenceKey(frequencyHz, recordKeys...)
 	m.mu.Lock()
 	record, exists := m.records[key]
 	if exists && strings.TrimSpace(transcript) != "" {
 		record.LastTranscript = strings.TrimSpace(transcript)
 		record.Callsigns = mergeUniqueStrings(record.Callsigns, ExtractCallsigns(transcript))
 		m.records[key] = record
+		m.recordsRevision++
 	}
 	m.mu.Unlock()
 }
@@ -1252,8 +1458,17 @@ func (m *MapperManager) UploadNow() MapperStatus {
 }
 
 func (m *MapperManager) ClearRecords() MapperStatus {
+	if m.recoveryError() != nil {
+		return m.Status()
+	}
 	m.mu.Lock()
+	if err := m.appendObservationLocked(MapperObservation{SchemaVersion: 2, At: time.Now(), Clear: true}); err != nil {
+		m.lastError = err.Error()
+		m.mu.Unlock()
+		return m.Status()
+	}
 	m.records = make(map[string]MapperFrequencyRecord)
+	m.recordsRevision++
 	m.lastSeen = make(map[string]time.Time)
 	m.uploadedRows = 0
 	m.lastUpload = nil
@@ -1308,6 +1523,100 @@ func (m *MapperManager) CSV() ([]byte, int, error) {
 	return output.Bytes(), len(records), nil
 }
 
+type CHIRPExportExclusion struct {
+	FrequencyHz float64 `json:"frequencyHz"`
+	Reason      string  `json:"reason"`
+}
+type CHIRPExportPreview struct {
+	Exportable int                    `json:"exportable"`
+	Verified   int                    `json:"verified"`
+	Excluded   []CHIRPExportExclusion `json:"excluded"`
+}
+
+func mapperCHIRPMode(modulation string) string {
+	switch strings.ToLower(strings.TrimSpace(modulation)) {
+	case "am":
+		return "AM"
+	case "fm":
+		return "FM"
+	case "nfm", "fmn", "narrow fm":
+		return "NFM"
+	case "wfm", "wide fm", "wideband fm":
+		return "WFM"
+	}
+	return ""
+}
+func mapperCHIRPExclusion(record MapperFrequencyRecord) string {
+	if !isFinitePositive(record.FrequencyHz) || record.FrequencyHz > 6e9 {
+		return "frequency is outside the supported receive range"
+	}
+	if mapperCHIRPMode(record.Modulation) == "" {
+		return "modulation cannot be represented by this analog CHIRP export: " + record.Modulation
+	}
+	protocol := strings.ToLower(strings.TrimSpace(record.ProtocolName))
+	switch protocol {
+	case "", "am", "fm", "nfm", "wfm", "analog", "analog voice", "fm voice":
+		return ""
+	}
+	return "protocol is not an analog receive memory: " + record.ProtocolName
+}
+func (m *MapperManager) chirpRecords() ([]MapperFrequencyRecord, CHIRPExportPreview) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	records := []MapperFrequencyRecord{}
+	preview := CHIRPExportPreview{Excluded: []CHIRPExportExclusion{}}
+	for _, record := range m.records {
+		if !mapperRecordFullyIdentified(record) {
+			continue
+		}
+		preview.Verified++
+		if reason := mapperCHIRPExclusion(record); reason != "" {
+			preview.Excluded = append(preview.Excluded, CHIRPExportExclusion{record.FrequencyHz, reason})
+			continue
+		}
+		records = append(records, record)
+	}
+	sort.Slice(records, func(i, j int) bool { return records[i].FrequencyHz < records[j].FrequencyHz })
+	sort.Slice(preview.Excluded, func(i, j int) bool { return preview.Excluded[i].FrequencyHz < preview.Excluded[j].FrequencyHz })
+	preview.Exportable = len(records)
+	return records, preview
+}
+func (m *MapperManager) CHIRPPreview() CHIRPExportPreview {
+	_, preview := m.chirpRecords()
+	return preview
+}
+
+// Export only verified, representable analog memories. Unsupported protocols
+// are reported by CHIRPPreview and never relabeled as analog NFM.
+func (m *MapperManager) CHIRPCSV() ([]byte, int, error) {
+	records, _ := m.chirpRecords()
+	var output bytes.Buffer
+	writer := csv.NewWriter(&output)
+	header := []string{"Location", "Name", "Frequency", "Duplex", "Offset", "Tone", "rToneFreq", "cToneFreq", "DtcsCode", "DtcsPolarity", "RxDtcsCode", "CrossMode", "Mode", "TStep", "Skip", "Comment"}
+	if err := writer.Write(header); err != nil {
+		return nil, 0, err
+	}
+	for index, record := range records {
+		name := firstNonEmpty(strings.TrimSpace(record.Name), strings.TrimSpace(record.ProtocolName), strings.TrimSpace(record.Modulation), fmt.Sprintf("Verified %d", index+1))
+		comment := "GP-SDR verified receive-only channel"
+		if record.ProtocolName != "" {
+			comment += " · " + record.ProtocolName
+		}
+		if record.IdentificationSource != "" {
+			comment += " · " + record.IdentificationSource
+		}
+		row := []string{strconv.Itoa(index), safeSpreadsheetText(name), strconv.FormatFloat(record.FrequencyHz/1e6, 'f', 6, 64), "off", "0", "", "88.5", "88.5", "023", "NN", "023", "Tone->Tone", mapperCHIRPMode(record.Modulation), "5", "", safeSpreadsheetText(comment)}
+		if err := writer.Write(row); err != nil {
+			return nil, 0, err
+		}
+	}
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		return nil, 0, err
+	}
+	return output.Bytes(), len(records), nil
+}
+
 func optionalFloat(value *float64, precision int) string {
 	if value == nil {
 		return ""
@@ -1340,7 +1649,7 @@ func mapperPeakHours(hourly [24]int) string {
 }
 
 func safeSpreadsheetText(value string) string {
-	value = strings.TrimSpace(value)
+	value = strings.TrimFunc(value, func(ch rune) bool { return unicode.IsSpace(ch) || unicode.IsControl(ch) || unicode.Is(unicode.Cf, ch) })
 	if value != "" && strings.ContainsRune("=+-@", rune(value[0])) {
 		return "'" + value
 	}
@@ -1364,7 +1673,7 @@ func (m *MapperManager) SaveCSV() (MapperExportResult, error) {
 }
 
 func (m *MapperManager) loop() {
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
 	for range ticker.C {
 		m.mu.RLock()
@@ -1378,24 +1687,67 @@ func (m *MapperManager) loop() {
 }
 
 func (m *MapperManager) persistRecords() {
+	m.mu.RLock()
+	blocked := len(m.loadErrors) > 0
+	m.mu.RUnlock()
+	if blocked {
+		return
+	}
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
 	m.mu.RLock()
-	data, err := json.MarshalIndent(m.records, "", "  ")
+	revision := m.recordsRevision
+	if revision != 0 && m.persistedRevision == revision {
+		m.mu.RUnlock()
+		return
+	}
+	// Copy mutable collections before encoding so slow removable storage and
+	// a large results journal do not hold up receiver observations or controls.
+	snapshot := make(map[string]MapperFrequencyRecord, len(m.records))
+	for key, record := range m.records {
+		record.Callsigns = append([]string(nil), record.Callsigns...)
+		record.AnalysisEvidence = append([]string(nil), record.AnalysisEvidence...)
+		record.JobIDs = append([]string(nil), record.JobIDs...)
+		record.DeviceIDs = append([]string(nil), record.DeviceIDs...)
+		if record.Location != nil {
+			location := *record.Location
+			record.Location = &location
+		}
+		if record.ReferenceDistanceMiles != nil {
+			distance := *record.ReferenceDistanceMiles
+			record.ReferenceDistanceMiles = &distance
+		}
+		snapshot[key] = record
+	}
 	m.mu.RUnlock()
+	// Whitespace is not evidence: retain every result while reducing snapshot
+	// writes and peak encoded-buffer memory on the Pi.
+	err := m.syncObservations()
+	var data []byte
+	if err == nil {
+		data, err = json.Marshal(snapshot)
+	}
 	if err == nil {
 		err = writeBytesAtomic(m.recordsPath, data)
 	}
+	m.mu.Lock()
 	if err != nil {
-		m.mu.Lock()
 		m.lastError = fmt.Sprintf("save Mapper results: %v", err)
-		m.mu.Unlock()
+	} else {
+		m.persistedRevision = revision
 	}
+	m.mu.Unlock()
 }
 
 func (m *MapperManager) persistJobs() {
-	m.persistMu.Lock()
-	defer m.persistMu.Unlock()
+	m.mu.RLock()
+	blocked := m.loadErrors[m.jobsPath] != ""
+	m.mu.RUnlock()
+	if blocked {
+		return
+	}
+	m.jobsPersistMu.Lock()
+	defer m.jobsPersistMu.Unlock()
 	m.mu.RLock()
 	jobs := make(map[string]MapperJob, len(m.jobs))
 	for id, job := range m.jobs {
@@ -1432,6 +1784,7 @@ func (m *MapperManager) upload(manual bool) {
 		if config.UploadVerifiedOnly && !mapperRecordFullyIdentified(signal) {
 			continue
 		}
+		signal.ID = key
 		rows = append(rows, signal)
 	}
 	m.mu.RUnlock()
@@ -1447,8 +1800,8 @@ func (m *MapperManager) upload(manual bool) {
 	m.finishUpload(rows, err)
 }
 
-func (m *MapperManager) UploadFrequency(frequencyHz float64) MapperStatus {
-	key := fmt.Sprintf("%.0f", frequencyHz)
+func (m *MapperManager) UploadFrequency(frequencyHz float64, recordKeys ...string) MapperStatus {
+	key := mapperEvidenceKey(frequencyHz, recordKeys...)
 	m.mu.RLock()
 	record, exists := m.records[key]
 	config := m.config
@@ -1471,6 +1824,7 @@ func (m *MapperManager) UploadFrequency(frequencyHz float64) MapperStatus {
 		m.mu.Unlock()
 		return m.Status()
 	}
+	record.ID = key
 	rows := []MapperFrequencyRecord{record}
 	err := m.postRows(config, rows)
 	m.finishUpload(rows, err)
@@ -1532,7 +1886,7 @@ func (m *MapperManager) finishUpload(rows []MapperFrequencyRecord, err error) {
 	m.lastError = ""
 	m.uploadedRows += len(rows)
 	for _, row := range rows {
-		m.lastSeen[fmt.Sprintf("%.0f", row.FrequencyHz)] = row.LastSeen
+		m.lastSeen[mapperEvidenceKey(row.FrequencyHz, row.ID)] = row.LastSeen
 	}
 }
 

@@ -3,7 +3,6 @@ package app
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"math"
 	"math/cmplx"
 	"os"
@@ -113,6 +112,8 @@ func (r *Runtime) DeleteCalibration(deviceID string) error {
 }
 
 func (r *Runtime) AutoCalibrate(request CalibrationRequest) (DeviceCalibration, error) {
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
 	if !isFinite(request.ReferenceHz) || request.ReferenceHz <= 0 {
 		return DeviceCalibration{}, errors.New("enter a known active reference frequency")
 	}
@@ -136,25 +137,17 @@ func (r *Runtime) AutoCalibrate(request CalibrationRequest) (DeviceCalibration, 
 	if device == nil {
 		return DeviceCalibration{}, errors.New("the selected receiver is not connected")
 	}
-	rate := request.SampleRateHz
-	if rate == 0 {
-		rate = 2_400_000
-	}
-	if device.Kind == "HackRF" && rate < minimumHackRFSampleRate {
-		rate = minimumHackRFSampleRate
-	}
-	spec := CaptureSpec{CenterFrequencyHz: int64(math.Round(request.ReferenceHz)), SampleRateHz: rate,
-		LNAGainDB: request.LNAGainDB, VGAGainDB: request.VGAGainDB}
-	stream, err := StartIQStream(*device, spec)
+	release, err := r.reserveReceivers("Auto calibration", []SDRDevice{*device})
 	if err != nil {
 		return DeviceCalibration{}, err
 	}
-	defer stream.Close()
-	data := make([]byte, rate*2)
-	if _, err := io.ReadFull(stream.Reader, data); err != nil {
+	defer release()
+	rate := compatibleUserSampleRate(*device, request.SampleRateHz, 2_400_000)
+	spec := CaptureSpec{CenterFrequencyHz: int64(math.Round(request.ReferenceHz)), SampleRateHz: rate, LNAGainDB: request.LNAGainDB, VGAGainDB: request.VGAGainDB}
+	data, format, err := captureWindow(*device, spec, time.Second, make(chan struct{}))
+	if err != nil {
 		return DeviceCalibration{}, err
 	}
-	format := DetectSampleFormat(data, stream.Format)
 	calibration, err := analyzeCalibration(data, format, rate, request.ReferenceHz)
 	if err != nil {
 		return DeviceCalibration{}, err
