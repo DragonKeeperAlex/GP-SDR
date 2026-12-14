@@ -185,6 +185,9 @@ func (m *MapperManager) QueryRecords(q MapperRecordQuery) (MapperRecordPage, err
 		}
 
 		identified := r.Name != "" || r.ProtocolName != "" || r.IdentificationSource != ""
+		if (q.State == "hits" || q.State == "heard-unknown") && r.Hits == 0 {
+			continue
+		}
 		switch q.State {
 		case "verified":
 			if !mapperRecordFullyIdentified(r) {
@@ -194,7 +197,7 @@ func (m *MapperManager) QueryRecords(q MapperRecordQuery) (MapperRecordPage, err
 			if !identified {
 				continue
 			}
-		case "unidentified":
+		case "unidentified", "heard-unknown":
 			if identified {
 				continue
 			}

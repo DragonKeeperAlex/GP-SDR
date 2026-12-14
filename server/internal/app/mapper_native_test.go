@@ -407,3 +407,56 @@ func BenchmarkNativeMapperFFT(b *testing.B) {
 		}
 	})
 }
+
+func TestNativeMapperChannelListSharesWindowsAndTracksEveryEntry(t *testing.T) {
+	t.Setenv("GPSDR_MAPPER_NATIVE_SCHEDULER", "1")
+	r := mapperTestRuntime(t)
+	job := nativeFixtureJob("simulator-0")
+	job.Config.ConcurrentChannels = 0
+	job.Config.Ranges = nil
+	for i := 9; i >= 0; i-- {
+		hz := 144e6 + float64(i)*12500
+		job.Config.Ranges = append(job.Config.Ranges, MapperPlanRange{hz, hz, 12500})
+	}
+	job.Config.Ranges = append(job.Config.Ranges, MapperPlanRange{450e6, 450e6, 12500})
+	preview, err := r.previewNativeMapperPlan(job)
+	if err != nil || preview.Windows != 2 || preview.Targets != 11 || len(preview.Batches) != 11 {
+		t.Fatalf("unexpected list plan %+v: %v", preview, err)
+	}
+	saved, err := r.SaveMapperJob(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.StartMapperJob(saved.ID); err != nil {
+		t.Fatal(err)
+	}
+	result := waitForMapperJob(t, r, saved.ID, func(j MapperJob) bool { return j.Progress.PassesCompleted >= 1 })
+	r.StopMapperJob(saved.ID)
+	if len(result.Progress.RangeVisits) != 11 {
+		t.Fatal("missing channel visits")
+	}
+	for i, visit := range result.Progress.RangeVisits {
+		if visit.Passes < 1 || visit.LastBatchAt.IsZero() {
+			t.Fatalf("channel %d never visited", i)
+		}
+	}
+	hits, err := r.mapper.QueryRecords(MapperRecordQuery{State: "hits", JobID: saved.ID})
+	if err != nil || hits.Matched != 1 || hits.Records[0].Hits == 0 {
+		t.Fatalf("quiet checks leaked into detections: %d, %v", hits.Matched, err)
+	}
+}
+
+func TestStationClipPreservesJobAndSiteScope(t *testing.T) {
+	path := "saved.wav"
+	s := EventStore{events: []TransmissionEvent{
+		{ID: "match", MapperRecordKey: "site1", MapperJobID: "band", FrequencyHz: 145e6, AudioPath: &path},
+		{ID: "different job", MapperRecordKey: "site1", MapperJobID: "other", FrequencyHz: 145e6, AudioPath: &path},
+		{ID: "different site", MapperRecordKey: "site2", MapperJobID: "band", FrequencyHz: 145e6, AudioPath: &path},
+	}}
+	if got := s.latestMapperClip(145e6, "site1", "band"); got != "match" {
+		t.Fatal(got)
+	}
+	if got := s.latestMapperClip(144e6, "site1", "band"); got != "" {
+		t.Fatal(got)
+	}
+}

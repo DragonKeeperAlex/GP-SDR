@@ -21,7 +21,7 @@ import (
 	"time"
 
 	"gpsdr.local/gpsdr/internal/app"
-	"gpsdr.local/gpsdr/web"
+	"gpsdr.local/gpsdr/web/station"
 )
 
 func main() {
@@ -79,7 +79,7 @@ func main() {
 	url := fmt.Sprintf("http://%s:%d/", addressHost, *port)
 	// Serve the touchscreen shell before rebuilding persisted state. On a Pi
 	// with a sizeable capture history that restoration can take over a minute.
-	server := app.NewServer(nil, web.Files, *host, uint16(*port), *token)
+	server := app.NewServer(nil, station.Files, *host, uint16(*port), *token)
 	if err := server.SetPasswordAuthentication(strings.TrimSpace(os.Getenv("GPSDR_WEB_PASSWORD_HASH")), os.Getenv("GPSDR_TRUST_PROXY_HEADERS") == "1"); err != nil {
 		log.Fatal(err)
 	}
@@ -107,6 +107,10 @@ func main() {
 			log.Fatal(err)
 		}
 	}()
+	// Station plans resume only when their saved intent explicitly requests it.
+	if _, configured := os.LookupEnv("GPSDR_MAPPER_NATIVE_SCHEDULER"); !configured {
+		os.Setenv("GPSDR_MAPPER_NATIVE_SCHEDULER", "1")
+	}
 	runtimeState, err := app.NewRuntime(*data, url, *demo)
 	if err != nil {
 		log.Fatal(err)

@@ -255,6 +255,7 @@ func discoverSoapy() []SDRDevice {
 	// settle, especially when the same board also advertises a USB URI.
 	output, _ := runTool(tool, []string{"--find"}, 12*time.Second)
 	blocks := strings.Split(output, "Found device")
+	probed := make(map[string]bool)
 	items := make([]SDRDevice, 0)
 	for index, block := range blocks[1:] {
 		driver := firstValue("driver =", block)
@@ -284,6 +285,10 @@ func discoverSoapy() []SDRDevice {
 			if uri != "" {
 				probeArgs += ",uri=" + uri
 			}
+			// USB and mDNS can both advertise the same pinned Ethernet device.
+			if uri != "" && probed[probeArgs] {
+				continue
+			}
 			probe, _ := runTool(tool, []string{"--probe=" + probeArgs}, 15*time.Second)
 			if !strings.Contains(probe, "Device identification") {
 				continue
@@ -291,6 +296,7 @@ func discoverSoapy() []SDRDevice {
 			if serial == "" {
 				serial = firstValue("hw_serial=", probe)
 			}
+			probed[probeArgs] = true
 			hardwareModel = firstValue("hw_model=", probe)
 			firmwareVersion = firstValue("fw_version=", probe)
 			transport = uri

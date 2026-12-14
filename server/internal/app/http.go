@@ -552,6 +552,7 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "GET" && path == "/api/fpv/frame":
 		s.runtime.ServeFPVFrame(w, r)
 	case r.Method == "GET" && path == "/api/storage":
+		s.runtime.refreshStorageStatus()
 		writeJSON(w, 200, s.runtime.StorageStatus())
 	case r.Method == "PUT" && path == "/api/storage/policy":
 		if !requestIsLocal(r) {
@@ -665,7 +666,8 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "POST" && path == "/api/range-sync/now":
 		writeJSON(w, 200, s.runtime.SyncRangesNow())
 	case r.Method == "GET" && path == "/api/mapper/records.csv":
-		page, err := s.runtime.mapper.QueryRecords(MapperRecordQuery{JobID: r.URL.Query().Get("job"), Sort: "frequency", All: true})
+		q := r.URL.Query()
+		page, err := s.runtime.mapper.QueryRecords(MapperRecordQuery{JobID: q.Get("job"), Search: q.Get("q"), State: q.Get("state"), Sort: "frequency", All: true})
 		if err != nil {
 			writeError(w, 400, err.Error())
 			return
@@ -904,6 +906,15 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/vnd.gp-sdr.profile+json")
 		w.Header().Set("Content-Disposition", "attachment; filename=GP-SDR-Profile.json")
 		_, _ = w.Write(data)
+	case r.Method == "GET" && path == "/api/mapper/clip":
+		q := r.URL.Query()
+		hz, err := strconv.ParseFloat(q.Get("frequencyHz"), 64)
+		if err != nil || !isFinitePositive(hz) {
+			writeError(w, 400, "Invalid frequency")
+			return
+		}
+		id := s.runtime.Events.latestMapperClip(hz, q.Get("record"), q.Get("job"))
+		writeJSON(w, 200, map[string]string{"id": id})
 	case r.Method == "GET" && path == "/api/events":
 		query := strings.TrimSpace(r.URL.Query().Get("q"))
 		if query != "" {

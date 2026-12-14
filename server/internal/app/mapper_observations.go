@@ -249,3 +249,82 @@ func (m *MapperManager) initializeObservationSchema(dataDirectory string) {
 		}
 	}
 }
+
+// rotateStationJournal checkpoints both readers of the observation sequence
+// before sealing the old journal. An interruption before rename replays the
+// same journal against the saved per-record high water marks.
+func (m *MapperManager) rotateStationJournal() error {
+	m.mu.RLock()
+	due := m.observationLimitBytes > 0 && m.observationBytes >= m.observationLimitBytes*9/10
+	m.mu.RUnlock()
+	if !due {
+		return nil
+	}
+
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	m.jobsPersistMu.Lock()
+	defer m.jobsPersistMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.observationBytes < m.observationLimitBytes*9/10 {
+		return nil
+	}
+	if len(m.loadErrors) != 0 {
+		return fmt.Errorf("cannot checkpoint an unhealthy Mapper journal")
+	}
+	info, err := os.Lstat(m.observationsPath)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != m.observationBytes {
+		return fmt.Errorf("observation journal changed outside Mapper")
+	}
+	var last uint64
+	for _, record := range m.records {
+		last = max(last, record.LastObservationSequence)
+	}
+	if last == 0 || last != m.observationSequence {
+		return fmt.Errorf("observation checkpoint does not cover the journal tail")
+	}
+	if err := m.syncObservations(); err != nil {
+		return err
+	}
+	data, err := json.Marshal(m.records)
+	if err != nil {
+		return err
+	}
+	if err = writeBytesAtomic(m.recordsPath, data); err != nil {
+		return err
+	}
+	if err = writeMapperJobs(m.jobsPath, m.jobs); err != nil {
+		return err
+	}
+	parent := filepath.Dir(m.observationsPath)
+	dir, err := os.Open(parent)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err = dir.Sync(); err != nil {
+		return err
+	}
+	archive, err := os.MkdirTemp(parent, fmt.Sprintf("observations-through-%d-", last))
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(m.observationsPath, filepath.Join(archive, filepath.Base(m.observationsPath))); err != nil {
+		return err
+	}
+	m.observationBytes = 0
+	m.persistedRevision = m.recordsRevision
+	sealed, err := os.Open(archive)
+	if err != nil {
+		return err
+	}
+	defer sealed.Close()
+	if err = sealed.Sync(); err != nil {
+		return err
+	}
+	return dir.Sync()
+}

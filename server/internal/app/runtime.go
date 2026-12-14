@@ -180,6 +180,7 @@ func NewRuntime(dataDirectory, webAddress string, demo bool) (*Runtime, error) {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for range ticker.C {
+			runtimeState.resumeStationAnalysis()
 			runtimeState.ProcessDeepAnalysis(context.Background(), 1)
 		}
 	}()

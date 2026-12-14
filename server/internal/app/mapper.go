@@ -157,6 +157,7 @@ type MapperStatus struct {
 }
 
 type MapperProgress struct {
+	RangeVisits             []MapperRangeVisit   `json:"rangeVisits,omitempty"`
 	HostRevisitSeconds      *float64             `json:"hostRevisitSeconds,omitempty"`
 	CaptureCoverage         *mapperCaptureStatus `json:"captureCoverage,omitempty"`
 	LastObservationSequence uint64               `json:"lastObservationSequence,omitempty"`
@@ -591,6 +592,9 @@ func validateMapperScanConfig(config MapperConfig) (MapperConfig, error) {
 	}
 	if config.ConcurrentChannels == 0 {
 		config.ConcurrentChannels = defaultMapperConcurrentChannels(config.Mode)
+		if len(config.Ranges) > 0 {
+			config.ConcurrentChannels = min(config.ConcurrentChannels, 128)
+		}
 	}
 	if config.ConcurrentChannels < 1 || config.ConcurrentChannels > 1024 {
 		return config, errors.New("simultaneous Mapper channels must be between 1 and 1,024")
@@ -1010,6 +1014,9 @@ func (m *MapperManager) Update(config MapperConfig) (MapperStatus, error) {
 	}
 	if config.ConcurrentChannels == 0 {
 		config.ConcurrentChannels = defaultMapperConcurrentChannels(config.Mode)
+		if len(config.Ranges) > 0 {
+			config.ConcurrentChannels = min(config.ConcurrentChannels, 128)
+		}
 	}
 	if config.ConcurrentChannels < 1 || config.ConcurrentChannels > 1024 {
 		return MapperStatus{}, errors.New("simultaneous Mapper channels must be between 1 and 1,024")

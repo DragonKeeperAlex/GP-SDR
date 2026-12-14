@@ -174,3 +174,35 @@ func (r *Runtime) reconcileOrphanedAnalysis() {
 		r.releaseAnalysis(id)
 	}
 }
+
+// When all live slots were occupied, saved channel evidence is still pending.
+// Drain one station list at a time through the existing single-owner worker.
+// Only select jobs that explicitly requested automatic live analysis.
+func (r *Runtime) resumeStationAnalysis() {
+	if !r.nativeMapperEnabled {
+		return
+	}
+	r.analysisMu.Lock()
+	busy := r.analysisRunning
+	r.analysisMu.Unlock()
+	if busy {
+		return
+	}
+	jobs := make(map[string]bool)
+	for _, job := range r.mapper.Jobs() {
+		if len(job.Config.Ranges) > 0 && job.Config.AnalysisPolicy == "live" {
+			jobs[job.ID] = true
+		}
+	}
+	if len(jobs) == 0 {
+		return
+	}
+	pending := r.pendingStoredAnalysis("")
+	for i := len(pending) - 1; i >= 0; i-- {
+		event := pending[i]
+		if jobs[event.MapperJobID] && event.AnalysisPolicy == "live" {
+			_, _ = r.StartDeferredAnalysis(event.MapperJobID, 1)
+			return
+		}
+	}
+}

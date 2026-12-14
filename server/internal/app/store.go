@@ -443,6 +443,21 @@ func (s *EventStore) Append(event TransmissionEvent) error {
 	return nil
 }
 
+func (s *EventStore) latestMapperClip(hz float64, record, job string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i := len(s.events) - 1; i >= 0; i-- {
+		e := &s.events[i]
+		if e.MapperJobID == "" || e.FrequencyHz != hz || e.AudioPath == nil || *e.AudioPath == "" {
+			continue
+		}
+		if (record == "" || e.MapperRecordKey == record) && (job == "" || e.MapperJobID == job) {
+			return e.ID
+		}
+	}
+	return ""
+}
+
 func (s *EventStore) Recent(limit int) []TransmissionEvent {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

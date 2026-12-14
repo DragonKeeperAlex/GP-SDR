@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GP-SDR · Mapper</title>
+<link rel="stylesheet" href="station.css">
+<script defer src="station.js"></script>
+</head>
+<body>
+<header><div class="bar">
+ <strong><span class="mark">▂▆▃▇▂</span> GP-SDR</strong>
+ <span id="link" role="status">Connecting…</span><span id="compute"></span><span id="storage"></span>
+</div></header>
+<main>
+<form id="login" hidden><h2>Station sign-in</h2><label id="prompt" for="secret">Password</label>
+<input id="secret" type="password" autocomplete="current-password" required><button>Sign in</button></form>
+<p id="error" role="alert" hidden></p>
+<div id="station" hidden>
+<div class="heading"><h1>Mapper</h1><button id="refresh">Refresh receivers</button></div>
+<div class="layout">
+<aside>
+<form id="editor">
+<h2 id="title">New scan</h2>
+<label for="name">Scan name</label><input required id="name" maxlength="100" placeholder="Local VHF">
+<label for="device">Receiver</label><select required id="device"></select>
+<small id="limits"></small>
+<label for="bands">Ranges or individual channels · MHz</label>
+<textarea required id="bands" rows="5" spellcheck="false" placeholder="144–148&#10;162.4&#10;450–470"></textarea>
+<small>One per line. Up to 8 ranges or 256 individual channels.</small>
+<div class="pair">
+<div><label for="step">Step · kHz</label><input required type="number" min="0.001" step="0.001" id="step" value="12.5"></div>
+<div><label for="dwell">Dwell · ms</label><input required type="number" min="100" max="5000" id="dwell" value="250"></div>
+</div>
+<details><summary>Capture settings</summary>
+<label for="width">Sample rate</label>
+<select id="width"><option value="0">Automatic</option><option value="2400000">2.4 MS/s</option><option value="8000000">8 MS/s</option><option value="16000000">16 MS/s</option></select>
+<label for="batch">Channels per capture · maximum</label><input required id="batch" min="1" max="128" type="number" value="128">
+<label for="margin">Noise margin · dB</label><input id="margin" type="number" min="3" max="30" placeholder="Automatic">
+<label class="check"><input id="resume" type="checkbox"> Resume active scan after restart</label>
+</details>
+<output id="preview"></output>
+<div class="actions"><button id="save">Save list</button><button class="primary" id="start">Save &amp; start</button></div>
+<button type="reset" id="cancelEdit" hidden>Cancel edit</button>
+</form>
+</aside>
+<section>
+<div class="heading"><h2>Band scan lists</h2><span id="count"></span></div>
+<div id="lists"></div>
+<div class="heading"><h2>Signal log</h2><button id="export">Export CSV</button></div>
+<div class="filters"><input id="query" type="search" placeholder="Frequency, name or protocol" aria-label="Search signal log">
+<select id="filter" aria-label="Filter by list"><option value="">All scans</option></select>
+<select id="state" aria-label="Filter signals"><option value="hits">Detected</option><option value="verified">Verified</option><option value="heard-unknown">Unidentified</option><option value="all">All checks</option></select></div>
+<div class="scroll"><table>
+<thead><tr><th>MHz</th><th>Identification</th><th>Hits / checks</th><th>Peak dBFS</th><th>Last seen</th></tr></thead>
+<tbody id="results"></tbody></table></div>
+<div class="heading"><span id="total"></span><div><button id="prev">Previous</button> <button id="next">Next</button></div></div>
+<div id="evidence" hidden></div>
+</section>
+</div></div>
+</main>
+</body></html>

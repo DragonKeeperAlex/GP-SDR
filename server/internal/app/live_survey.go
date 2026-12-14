@@ -779,7 +779,7 @@ func mapperSurveyProfile(job MapperJob) ScanProfile {
 	config := job.Config
 	recordForLater := config.AnalysisPolicy == "manual" || config.AnalysisPolicy == "after-job"
 	return ScanProfile{ID: "mapper-job-" + job.ID, Name: job.Name, Settings: SurveySettings{NoiseMarginDB: config.NoiseMarginDB,
-		RecordAudio: recordForLater || config.Mode == "decipher" || config.Mode == "adaptive", RecordIQForUnknown: true, TranscribeVoice: config.Transcribe}}
+		RecordAudio: recordForLater || len(config.Ranges) > 0 || config.Mode == "decipher" || config.Mode == "adaptive", RecordIQForUnknown: true, TranscribeVoice: config.Transcribe}}
 }
 
 func (r *Runtime) finishMapperJob(id string, sessionID uint64, runError error) {
@@ -1183,6 +1183,7 @@ func (r *Runtime) processSurveyTargetCapture(stop <-chan struct{}, profile ScanP
 		FrequencyHz: target.FrequencyHz, BandwidthHz: target.BandwidthHz, SignalDBFS: level.SignalDB,
 		NoiseDBFS: level.NoiseDB, Modulation: mode, ProtocolName: protocol, Label: &label,
 		DeviceID: device.ID, Confidence: math.Max(confidence, analysis.Confidence), Analysis: &analysis}
+	analyzeHit := mapperRun != nil && (mapperRun.NativeSchedule || mapperRun.Config.Mode == "adaptive")
 	if mapperRun != nil {
 		event.MapperRecordKey = mapperScopeKey(event.FrequencyHz, mapperRun.Config)
 		event.MapperJobID = mapperRun.JobID
@@ -1197,7 +1198,7 @@ func (r *Runtime) processSurveyTargetCapture(stop <-chan struct{}, profile ScanP
 		event.RequestedDecoder = stringValue(target.Decoder)
 		event.AnalysisPolicy = firstNonEmpty(mapperRun.Config.AnalysisPolicy, "live")
 		event.IQRetentionPolicy = firstNonEmpty(mapperRun.Config.RejectedIQPolicy, "quarantine")
-		if event.AnalysisPolicy != "live" || mapperRun.Config.Mode == "adaptive" {
+		if event.AnalysisPolicy != "live" || analyzeHit {
 			event.AnalysisStatus = "pending"
 		}
 	}
@@ -1244,8 +1245,8 @@ func (r *Runtime) processSurveyTargetCapture(stop <-chan struct{}, profile ScanP
 		}
 	}
 	deferAnalysis := mapperRun != nil && mapperRun.Config.AnalysisPolicy != "" && mapperRun.Config.AnalysisPolicy != "live"
-	event.TranscriptionRequested = !deferAnalysis && !(mapperRun != nil && mapperRun.Config.Mode == "adaptive") && profile.Settings.TranscribeVoice && event.AudioPath != nil
-	liveAdaptive := !deferAnalysis && mapperRun != nil && mapperRun.Config.Mode == "adaptive" && event.IQPath != nil
+	event.TranscriptionRequested = !deferAnalysis && !analyzeHit && profile.Settings.TranscribeVoice && event.AudioPath != nil
+	liveAdaptive := !deferAnalysis && analyzeHit && event.IQPath != nil
 	admitted := liveAdaptive && r.analysisWork.claim(event, "live")
 	if admitted {
 		event.AnalysisStatus = "running"
@@ -1276,7 +1277,7 @@ func (r *Runtime) processSurveyTargetCapture(stop <-chan struct{}, profile ScanP
 			r.decodeEvent(stop, event, candidate.DecoderID, result.Audio, result.AudioRateHz, evidenceSpec, decoderIQPath)
 		}()
 	}
-	if !deferAnalysis && !(mapperRun != nil && mapperRun.Config.Mode == "adaptive" && event.IQPath != nil) && profile.Settings.TranscribeVoice && event.AudioPath != nil {
+	if !deferAnalysis && !liveAdaptive && profile.Settings.TranscribeVoice && event.AudioPath != nil {
 		go r.transcribeEvent(stop, event.ID, event.FrequencyHz, *event.AudioPath)
 	}
 	return true

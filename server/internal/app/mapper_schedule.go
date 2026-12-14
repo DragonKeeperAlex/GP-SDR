@@ -35,9 +35,19 @@ func validateMapperPlan(config MapperConfig) (MapperConfig, error) {
 		}
 		return config, nil
 	}
-	if len(config.Ranges) > 8 || config.Mode != "discovery" || config.ScheduleEnabled || config.UseAllReceivers ||
+	if len(config.Ranges) > 256 {
+		return config, errors.New("a scan list supports at most 256 channels")
+	}
+	if len(config.Ranges) > 8 {
+		for _, segment := range config.Ranges {
+			if segment.StartHz != segment.EndHz {
+				return config, errors.New("use up to eight ranges or a list of up to 256 individual frequencies")
+			}
+		}
+	}
+	if config.Mode != "discovery" || config.ScheduleEnabled || config.UseAllReceivers ||
 		config.DwellMilliseconds > 5_000 || config.ConcurrentChannels > 128 {
-		return config, errors.New("native Mapper requires Discovery, one pinned receiver, up to eight ranges, five seconds per batch and 128 channels")
+		return config, errors.New("native Mapper requires Discovery, one pinned receiver, up to five seconds per batch and 128 channels")
 	}
 	config.Ranges = slices.Clone(config.Ranges)
 	var total float64
@@ -68,6 +78,7 @@ type mapperScheduleBatch struct {
 }
 
 type mapperRangeCursor struct {
+	entries []int
 	batches []mapperScheduleBatch
 	next    int
 	passes  int
@@ -89,7 +100,11 @@ func deviceTunesBetween(device SDRDevice, start, end float64) bool {
 
 func newMapperBatchScheduler(job MapperJob, device SDRDevice) (*mapperBatchScheduler, error) {
 	scheduler := &mapperBatchScheduler{}
-	for _, segment := range job.Config.Ranges {
+	// A channel list can share one wideband capture across nearby entries.
+	// A true range retains an independent cursor and wall-time allocation.
+	channels := make(map[float64]int)
+	var singles []surveyTarget
+	for entry, segment := range job.Config.Ranges {
 		if !deviceTunesBetween(device, segment.StartHz, segment.EndHz) {
 			return nil, fmt.Errorf("Mapper range %.3f–%.3f MHz is outside the pinned receiver's tuning limits", segment.StartHz/1e6, segment.EndHz/1e6)
 		}
@@ -99,24 +114,46 @@ func newMapperBatchScheduler(job MapperJob, device SDRDevice) (*mapperBatchSched
 		if err != nil {
 			return nil, err
 		}
-		var cursor mapperRangeCursor
-		for _, batch := range mapperJobTargetBatches(rangeJob, device, targets) {
-			spec, ok := mapperBatchCaptureSpec(device, batch)
-			if !ok || !deviceTunesBetween(device, float64(spec.CenterFrequencyHz), float64(spec.CenterFrequencyHz)) {
-				return nil, errors.New("a native Mapper batch cannot be tuned inside the pinned receiver's limits")
-			}
-			if spec.SampleRateHz > maximumCaptureRate(device) ||
-				(job.Config.SampleRateHz != 0 && spec.SampleRateHz != job.Config.SampleRateHz) ||
-				(device.SampleRateMinimumHz > 0 && float64(spec.SampleRateHz) < device.SampleRateMinimumHz) {
-				return nil, errors.New("native Mapper sample rate is unsupported by the pinned receiver")
-			}
-			cursor.batches = append(cursor.batches, mapperScheduleBatch{batch, scheduler.totalBatches, scheduler.totalTargets})
-			scheduler.totalBatches++
-			scheduler.totalTargets += len(batch.Targets)
+		if segment.StartHz == segment.EndHz {
+			channels[segment.StartHz] = entry
+			singles = append(singles, targets[0])
+			continue
 		}
-		scheduler.ranges = append(scheduler.ranges, cursor)
+		scheduler.ranges = append(scheduler.ranges, mapperRangeCursor{entries: []int{entry}})
+		for _, batch := range mapperJobTargetBatches(rangeJob, device, targets) {
+			if err := scheduler.addBatch(job, device, batch); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, batch := range mapperJobTargetBatches(job, device, singles) {
+		var entries []int
+		for _, target := range batch.Targets {
+			entries = append(entries, channels[target.FrequencyHz])
+		}
+		scheduler.ranges = append(scheduler.ranges, mapperRangeCursor{entries: entries})
+		if err := scheduler.addBatch(job, device, batch); err != nil {
+			return nil, err
+		}
 	}
 	return scheduler, nil
+}
+
+func (scheduler *mapperBatchScheduler) addBatch(job MapperJob, device SDRDevice, batch surveyTargetBatch) error {
+	cursor := &scheduler.ranges[len(scheduler.ranges)-1]
+	spec, ok := mapperBatchCaptureSpec(device, batch)
+	if !ok || !deviceTunesBetween(device, float64(spec.CenterFrequencyHz), float64(spec.CenterFrequencyHz)) {
+		return errors.New("a native Mapper batch cannot be tuned inside the pinned receiver's limits")
+	}
+	if spec.SampleRateHz > maximumCaptureRate(device) ||
+		(job.Config.SampleRateHz != 0 && spec.SampleRateHz != job.Config.SampleRateHz) ||
+		(device.SampleRateMinimumHz > 0 && float64(spec.SampleRateHz) < device.SampleRateMinimumHz) {
+		return errors.New("native Mapper sample rate is unsupported by the pinned receiver")
+	}
+	cursor.batches = append(cursor.batches, mapperScheduleBatch{batch, scheduler.totalBatches, scheduler.totalTargets})
+	scheduler.totalBatches++
+	scheduler.totalTargets += len(batch.Targets)
+	return nil
 }
 
 // Select the least-served range by measured wall time. Ties rotate in plan
@@ -203,6 +240,31 @@ func (r *Runtime) recoverNativeMapperPlans() {
 	}
 }
 
+type MapperRangeVisit struct {
+	LastBatchAt time.Time `json:"lastBatchAt"`
+	Passes      int       `json:"passes"`
+	NextBatch   int       `json:"nextBatch"`
+	Batches     int       `json:"batches"`
+}
+
+// Snapshot progress after an evaluated batch. Published slices are immutable
+// because HTTP readers retain job snapshots after the manager lock is released.
+func (m *MapperManager) recordRangeVisit(id string, session uint64, cursor mapperRangeCursor, at time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	job, ok := m.jobs[id]
+	if !ok || m.jobSessions[id] != session {
+		return
+	}
+	visits := make([]MapperRangeVisit, len(job.Config.Ranges))
+	copy(visits, job.Progress.RangeVisits)
+	for _, index := range cursor.entries {
+		visits[index] = MapperRangeVisit{at, cursor.passes, cursor.next + 1, len(cursor.batches)}
+	}
+	job.Progress.RangeVisits = visits
+	m.jobs[id] = job
+}
+
 func (r *Runtime) runNativeMapper(job MapperJob, device SDRDevice, handle *mapperJobRuntime) (sessionID uint64, runError error) {
 	scheduler := handle.scheduler
 	sessionID = r.mapper.BeginJobSession(job.ID, scheduler.totalTargets, scheduler.totalBatches)
@@ -213,9 +275,30 @@ func (r *Runtime) runNativeMapper(job MapperJob, device SDRDevice, handle *mappe
 	failures := 0
 	var previous CaptureInterval
 	lastVisits := make([]time.Time, scheduler.totalBatches)
+	rollover := os.Getenv("GPSDR_STATION_ROLLOVER") == "1"
+	var nextStorageCheck time.Time
 	for !surveyStopped(handle.stop) {
+		if time.Now().After(nextStorageCheck) && r.dataDirectory != "" {
+			r.refreshStorageStatus()
+			total, free, err := filesystemCapacity(r.dataDirectory)
+			if err != nil {
+				return sessionID, fmt.Errorf("checking station storage: %w", err)
+			}
+			if r.StorageStatus().TotalBytes >= 100_000_000_000 {
+				return sessionID, errors.New("station storage reached 100 GB, scan stopped to preserve existing captures")
+			}
+			if total > 0 && free < min(total/10, uint64(30_000_000_000)) {
+				return sessionID, errors.New("low free space on station disk, scan stopped to preserve existing captures")
+			}
+			nextStorageCheck = time.Now().Add(5 * time.Second)
+		}
 		if err := r.mapper.recoveryError(); err != nil {
 			return sessionID, err
+		}
+		if rollover {
+			if err := r.mapper.rotateStationJournal(); err != nil {
+				return sessionID, fmt.Errorf("station journal rollover: %w", err)
+			}
 		}
 		index, batch := scheduler.pick()
 		frequencies := make([]float64, 0, len(batch.Targets))
@@ -227,6 +310,22 @@ func (r *Runtime) runNativeMapper(job MapperJob, device SDRDevice, handle *mappe
 		start := r.mapperTime()
 		run := &mapperRunContext{JobID: job.ID, SessionID: sessionID, ReceiverSession: handle.session, Config: config,
 			Tuning: tuning, ConsecutiveFailures: &failures, PreviousCapture: &previous, NativeSchedule: true}
+		if device.Kind == "Simulator" {
+			select {
+			case <-handle.stop:
+				return sessionID, nil
+			case <-time.After(batch.Targets[0].Dwell):
+			}
+			for offset, target := range batch.Targets {
+				active := batch.targetIndex+offset == int(sessionID%uint64(scheduler.totalTargets))
+				r.mapper.ObserveJob(job.ID, device.ID, config, target.FrequencyHz, active, -48, -84, "Simulated", "", "Demo signal", "")
+			}
+			if scheduler.charge(index, r.mapperTime().Sub(start), true) {
+				r.mapper.CompleteJobPass(job.ID, sessionID)
+			}
+			r.mapper.recordRangeVisit(job.ID, sessionID, scheduler.ranges[index], r.mapperTime())
+			continue
+		}
 		keepRunning := r.processSurveyBatch(handle.stop, profile, device, batch.surveyTargetBatch, run)
 		if !keepRunning {
 			return sessionID, run.Failure
@@ -240,7 +339,11 @@ func (r *Runtime) runNativeMapper(job MapperJob, device SDRDevice, handle *mappe
 				r.mapper.recordMapperRevisit(job.ID, sessionID, start.Sub(last))
 			}
 		}
-		if scheduler.charge(index, r.mapperTime().Sub(start), evaluated) {
+		complete := scheduler.charge(index, r.mapperTime().Sub(start), evaluated)
+		if evaluated {
+			r.mapper.recordRangeVisit(job.ID, sessionID, scheduler.ranges[index], r.mapperTime())
+		}
+		if complete {
 			r.mapper.CompleteJobPass(job.ID, sessionID)
 		}
 	}
@@ -255,6 +358,7 @@ type mapperPlanPreview struct {
 	ReceiverID string `json:"receiverID"`
 	Owner      string `json:"currentOwner,omitempty"`
 	Batches    []int  `json:"batchesPerRange"`
+	Windows    int    `json:"captureWindows"`
 	Targets    int    `json:"totalTargets"`
 	Enabled    bool   `json:"nativeSchedulerEnabled"`
 }
@@ -279,9 +383,11 @@ func (r *Runtime) previewNativeMapperPlan(job MapperJob) (mapperPlanPreview, err
 		if err != nil {
 			return mapperPlanPreview{}, err
 		}
-		preview := mapperPlanPreview{ReceiverID: device.ID, Owner: device.Owner, Targets: schedule.totalTargets, Enabled: r.nativeMapperEnabled}
+		preview := mapperPlanPreview{Windows: schedule.totalBatches, Batches: make([]int, len(config.Ranges)), ReceiverID: device.ID, Owner: device.Owner, Targets: schedule.totalTargets, Enabled: r.nativeMapperEnabled}
 		for _, segment := range schedule.ranges {
-			preview.Batches = append(preview.Batches, len(segment.batches))
+			for _, index := range segment.entries {
+				preview.Batches[index] = len(segment.batches)
+			}
 		}
 		return preview, nil
 	}
