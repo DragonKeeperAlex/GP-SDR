@@ -966,3 +966,15 @@ monitor cycle and exposes per-system lock history. Synthetic telemetry replay
 passed 16 control loss and recovery cycles with two simultaneous stream
 identities and 240 missed polls. RF recovery and intelligible voice remain
 open. No running receiver process or scheduled release was changed.
+
+### 2026-12-14 · Mapper station branch · Mac Pro trial
+
+RF-07, RF-09, MAP-01, MAP-04, MAP-09 and MAP-11 remain open. Isolated
+receive-only candidate based on 7144ef6, separate data and loopback listener.
+The 90-second dual sweep completed 1,282,319 checks across 654 evaluated
+windows, with two cancellations at stop. A subsequent timed HackRF a447
+7.074 MHz slot returned eight FT8 messages. P25 Phase 1 fixture replay
+returned five expected records and zero on silence. No live P25 acceptance.
+See [station validation](MAPPER_STATION_VALIDATION.md) for limits, storage
+settings, benchmark evidence and next acceptance steps. Original service
+was left in place. The final storage refactor was retested offline.

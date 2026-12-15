@@ -27,7 +27,8 @@ struct Scan: Decodable, Identifiable {
     struct Progress: Decodable {
         let passesCompleted, checksCompleted: Int
         let hostRevisitSeconds: Double?
-        let currentLabel: String?
+        let currentLabel, receiverWarning: String?
+        let streamResets: Int?
         struct Coverage: Decodable { let sampleRateHz: Int? }
         let captureCoverage: Coverage?
     }
@@ -358,6 +359,8 @@ struct MapperView: View {
                 if let rate=p.captureCoverage?.sampleRateHz,rate>0 { Text(mhz(Double(rate))+" MS/s") }
             }.monospacedDigit()
             if scan.active, let label=p.currentLabel { Text(label).foregroundStyle(.secondary) }
+            if let warning=p.receiverWarning { Text(warning).foregroundStyle(.orange) }
+            if let resets=p.streamResets, resets>0 { Text("Receiver stream resets: \(resets)").foregroundStyle(.secondary) }
             if let error=scan.lastError,!error.isEmpty { Text(error).foregroundStyle(.orange) }
         }.padding(18)
     }

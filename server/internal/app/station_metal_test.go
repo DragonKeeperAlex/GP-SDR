@@ -40,7 +40,7 @@ func TestStationMetal(t *testing.T) {
 			if raw == nil {
 				t.Fatal("no hardware result")
 			}
-			gpu := spectrumLevels(raw, rate, center, channels)
+			gpu := stationLevels(raw, rate, center, channels)
 			for id, c := range cpu {
 				g := gpu[id]
 				maxErr = max(maxErr, math.Abs(g.SignalDB-c.SignalDB), math.Abs(g.NoiseDB-c.NoiseDB), math.Abs(g.PeakDB-c.PeakDB))
@@ -55,7 +55,7 @@ func TestStationMetal(t *testing.T) {
 			if raw == nil {
 				t.Fatal("GPU unavailable")
 			}
-			spectrumLevels(raw, rate, center, channels)
+			stationLevels(raw, rate, center, channels)
 		}
 		t.Logf("%d CPU %s Metal %s max error %.6f dB", rate, baseline, time.Since(start)/10, maxErr)
 	}

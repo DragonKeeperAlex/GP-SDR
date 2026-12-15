@@ -161,6 +161,8 @@ type MapperStatus struct {
 }
 
 type MapperProgress struct {
+	ReceiverWarning         string               `json:"receiverWarning,omitempty"`
+	StreamResets            int                  `json:"streamResets,omitempty"`
 	RangeVisits             []MapperRangeVisit   `json:"rangeVisits,omitempty"`
 	HostRevisitSeconds      *float64             `json:"hostRevisitSeconds,omitempty"`
 	CaptureCoverage         *mapperCaptureStatus `json:"captureCoverage,omitempty"`

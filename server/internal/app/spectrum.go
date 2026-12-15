@@ -39,7 +39,7 @@ func stationSpectrum(data []byte, format SampleFormat, sampleRate int, center fl
 		plan = &wideDetector
 		if format == ComplexSigned8 && os.Getenv("GPSDR_METAL") == "1" {
 			if peaks := metalfft.Peaks(data); peaks != nil {
-				return spectrumLevels(peaks, sampleRate, center, channels), nil
+				return stationLevels(peaks, sampleRate, center, channels), nil
 			}
 		}
 	}
@@ -93,6 +93,9 @@ func spectrumPlan(data []byte, format SampleFormat, sampleRate int, centerFreque
 		for i, v := range other {
 			accumulated[i] = max(accumulated[i], v)
 		}
+	}
+	if plan == &wideDetector {
+		return stationLevels(accumulated, sampleRate, centerFrequency, channels), nil
 	}
 	return spectrumLevels(accumulated, sampleRate, centerFrequency, channels), nil
 }

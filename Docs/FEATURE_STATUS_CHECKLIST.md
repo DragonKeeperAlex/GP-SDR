@@ -727,3 +727,11 @@ monitor cycle and exposes per-system lock history. Synthetic telemetry replay
 passed 16 control loss and recovery cycles with two simultaneous stream
 identities and 240 missed polls. RF recovery and intelligible voice remain
 open. No running receiver process or scheduled release was changed.
+
+### 2026-12-14 · Mac Pro Mapper station validation
+
+Short simultaneous Pluto and HackRF a447 receive trial and one live FT8
+slot passed on an isolated build. Metal FFT correctness passed on both
+sample rates. Noise-floor recovery and quota behavior have synthetic
+coverage. Sustained reception, archive retention and live P25 remain open.
+See [station validation](MAPPER_STATION_VALIDATION.md). No release change.

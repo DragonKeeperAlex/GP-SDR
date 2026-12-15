@@ -339,23 +339,24 @@ func (r *Runtime) runNativeMapper(job MapperJob, device SDRDevice, handle *mappe
 	failures := 0
 	var previous CaptureInterval
 	var hold signalHold
+	var health stationHealth
 	var stream stationStream
+	guard, err := newStationStorageGuardFromEnv(r.dataDirectory)
+	if err != nil {
+		return sessionID, err
+	}
 	defer stream.close()
 	lastVisits := make([]time.Time, scheduler.totalBatches)
 	rollover := os.Getenv("GPSDR_STATION_ROLLOVER") == "1"
 	var nextStorageCheck time.Time
 	for !surveyStopped(handle.stop) {
 		if time.Now().After(nextStorageCheck) && r.dataDirectory != "" {
-			r.refreshStorageStatus()
-			total, free, err := filesystemCapacity(r.dataDirectory)
-			if err != nil {
-				return sessionID, fmt.Errorf("checking station storage: %w", err)
+			if err := guard.Check(); err != nil {
+				return sessionID, err
 			}
+			r.refreshStorageStatus()
 			if r.StorageStatus().TotalBytes >= 100_000_000_000 {
 				return sessionID, errors.New("station storage reached 100 GB, scan stopped to preserve existing captures")
-			}
-			if total > 0 && free < min(total/10, uint64(30_000_000_000)) {
-				return sessionID, errors.New("low free space on station disk, scan stopped to preserve existing captures")
 			}
 			if rollover && os.Getenv("GPSDR_STATION_COMPRESS") == "1" {
 				path, err := sealStationCoverage(filepath.Join(r.dataDirectory, "Data"), 32<<20, 5<<20)
@@ -391,7 +392,7 @@ func (r *Runtime) runNativeMapper(job MapperJob, device SDRDevice, handle *mappe
 		r.mapper.BeginJobBatch(job.ID, sessionID, batch.batchIndex, scheduler.totalBatches, batch.targetIndex, scheduler.totalTargets,
 			frequencies, label, 0)
 		start := r.mapperTime()
-		run := &mapperRunContext{Visit: scheduler.ranges[index].passes, JobID: job.ID, SessionID: sessionID, ReceiverSession: handle.session, Config: config,
+		run := &mapperRunContext{Health: &health, WindowIndex: batch.batchIndex, Visit: scheduler.ranges[index].passes, JobID: job.ID, SessionID: sessionID, ReceiverSession: handle.session, Config: config,
 			Tuning: tuning, ConsecutiveFailures: &failures, PreviousCapture: &previous, NativeSchedule: true}
 		if config.ScanStrategy != "" && stationTezuka(device) && os.Getenv("GPSDR_STATION_WINDOWS") == "1" {
 			run.Stream = &stream

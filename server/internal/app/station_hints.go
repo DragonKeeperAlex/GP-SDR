@@ -32,7 +32,7 @@ func p25Sync(pcm []int16, rate int) bool {
 		variance := power - sum*sum/n
 		const balance = -2.0
 		covariance := dot - sum*balance/n
-		if variance > 1e7 && covariance*covariance > .96*.96*(n-balance*balance/n)*variance {
+		if variance > 24*9 && covariance*covariance > .96*.96*(n-balance*balance/n)*variance {
 			return true
 		}
 	}

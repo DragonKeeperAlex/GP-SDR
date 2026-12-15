@@ -36,6 +36,8 @@ const (
 )
 
 type mapperRunContext struct {
+	Health              *stationHealth
+	WindowIndex         int
 	Visit               int
 	Stream              *stationStream
 	Failure             error
@@ -246,6 +248,13 @@ func mapperJobTargetBatches(job MapperJob, device SDRDevice, targets []surveyTar
 	ordered := append([]surveyTarget(nil), targets...)
 	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].FrequencyHz < ordered[j].FrequencyHz })
 	batches := make([]surveyTargetBatch, 0, (len(ordered)+limit-1)/limit)
+	fitsWindow := func(targets []surveyTarget, rate int) bool {
+		if job.Config.ScanStrategy != "" && rate >= 16000000 {
+			// Reserve enough tuning slack to move DC by 50 kHz on alternate passes.
+			rate -= int(math.Ceil(2 * stationShiftHz / .84))
+		}
+		return mapperTargetsFitSampleWindow(targets, rate)
+	}
 	for len(ordered) > 0 {
 		count := 1
 		if job.Config.ScanStrategy != "" {
@@ -253,14 +262,14 @@ func mapperJobTargetBatches(job MapperJob, device SDRDevice, targets []surveyTar
 			rate := mapperBatchSampleRate(device, job.Config, ordered[:1])
 			if job.Config.SampleRateHz != 0 || rate >= 16_000_000 {
 				count = max(1, sort.Search(min(limit, len(ordered)), func(i int) bool {
-					return !mapperTargetsFitSampleWindow(ordered[:i+1], rate)
+					return !fitsWindow(ordered[:i+1], rate)
 				}))
 			}
 		}
 		for count < len(ordered) && count < limit {
 			candidate := ordered[:count+1]
 			rate := mapperBatchSampleRate(device, job.Config, candidate)
-			if !mapperTargetsFitSampleWindow(candidate, rate) {
+			if !fitsWindow(candidate, rate) {
 				break
 			}
 			count++
@@ -850,6 +859,9 @@ func (r *Runtime) processSurveyBatch(stop <-chan struct{}, profile ScanProfile, 
 	if !ok {
 		return r.captureFailure(mapperRun, errors.New("Mapper channels do not fit inside the selected receiver bandwidth"))
 	}
+	if mapperRun != nil && mapperRun.NativeSchedule && mapperRun.Config.ScanStrategy != "" {
+		spec = stationShift(spec, device, batch, mapperRun.Visit)
+	}
 	if mapperRun != nil && mapperRun.Tuning != nil {
 		spec = mapperRun.Tuning.apply(spec)
 	} else {
@@ -967,6 +979,15 @@ func (r *Runtime) processSurveyBatch(stop <-chan struct{}, profile ScanProfile, 
 	} else {
 		var hints map[int]string
 		if quick {
+			if mapperRun.Health != nil && !surveyStopped(stop) {
+				changed, reset := mapperRun.Health.observe(mapperRun.WindowIndex, definitions, levels, receivedAt, mapperRun.Stream != nil && mapperRun.Stream.cmd != nil)
+				if reset {
+					mapperRun.Stream.close()
+				}
+				if changed {
+					r.mapper.recordStationHealth(mapperRun)
+				}
+			}
 			hints = stationHints(data, format, spec, definitions, levels, mapperRun.Visit)
 		}
 		var quiet []MapperObservation

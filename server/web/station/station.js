@@ -189,6 +189,8 @@ function progressText(p, active) {
   if (active && p.currentLabel?.startsWith('Holding')) stats.push(p.currentLabel);
   else if (active && p.currentFrequencyHz) stats.push(mhz(p.currentFrequencyHz) + ' MHz');
   if (p.hostRevisitSeconds) stats.push('Last revisit ' + p.hostRevisitSeconds.toFixed(1) + ' s');
+  if (p.streamResets) stats.push(p.streamResets + ' receiver stream resets');
+  if (p.receiverWarning) stats.push(p.receiverWarning);
   return stats.join(' · ');
 }
 
