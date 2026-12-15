@@ -985,3 +985,12 @@ One isolated run stopped after Pluto stream EOF. Local Terminal replacement
 started at 00:14 PST. See [station validation](MAPPER_STATION_VALIDATION.md).
 The compression queue and bounded stream diagnostics are separate from
 the running build. No automatic deletion or production service change.
+
+### 2026-12-15 · UI-05, UI-06, UI-07, MAP-04 in progress
+
+[Radio Scan and Band Monitor](MAPPER_LISTENING.md) restored in the Mapper
+candidate based on 5016931. Software fixtures cover selection, signal loss,
+timeout exclusion, concurrent NFM streams, range planning, stop and browser
+mixing controls. Physical listening, real adjacent-channel rejection, DCS,
+CTCSS and continuous wideband throughput remain open. No cutover during
+the independent Mac Pro soak.

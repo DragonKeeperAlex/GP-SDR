@@ -66,9 +66,26 @@ func (h *signalHold) keep(index int, channels []mapperChannelCoverage, now time.
 	return false
 }
 func validateMapperPlan(config MapperConfig) (MapperConfig, error) {
+	if stationAudioMode(config.ScanStrategy) {
+		if config.DwellMilliseconds > 250 {
+			return config, errors.New("use 20–250 ms frames for live audio")
+		}
+		config.PreferredMode = "nfm"
+		config.DetectionBandwidthHz = 12500
+		if config.ScanStrategy == "monitor" {
+			if len(config.Ranges) > 4 {
+				return config, errors.New("choose up to four monitor channels")
+			}
+			for _, r := range config.Ranges {
+				if r.StartHz != r.EndHz {
+					return config, errors.New("choose individual monitor frequencies or use Radio Scan for ranges")
+				}
+			}
+		}
+	}
 	if config.ScanStrategy != "" {
-		if (config.ScanStrategy != "fast" && config.ScanStrategy != "hold") || len(config.Ranges) == 0 || config.TimedFT8 || config.PreferredDecoder != "" {
-			return config, errors.New("fast and hold require a native power scan without a dedicated decoder")
+		if (config.ScanStrategy != "fast" && config.ScanStrategy != "hold" && !stationAudioMode(config.ScanStrategy)) || len(config.Ranges) == 0 || config.TimedFT8 || config.PreferredDecoder != "" {
+			return config, errors.New("select a valid range or channel list without a dedicated decoder")
 		}
 		if config.MaxHoldSeconds == 0 {
 			config.MaxHoldSeconds = 15
@@ -199,6 +216,9 @@ func newMapperBatchScheduler(job MapperJob, device SDRDevice) (*mapperBatchSched
 		if err := scheduler.addBatch(job, device, batch); err != nil {
 			return nil, err
 		}
+	}
+	if job.Config.ScanStrategy == "monitor" && scheduler.totalBatches != 1 {
+		return nil, errors.New("these channels need more than one tuning window. Choose closer peaks, increase the sample rate or use Radio Scan")
 	}
 	return scheduler, nil
 }
@@ -340,6 +360,8 @@ func (r *Runtime) runNativeMapper(job MapperJob, device SDRDevice, handle *mappe
 	var previous CaptureInterval
 	var hold signalHold
 	var health stationHealth
+	var radio stationRadio
+	defer radio.close()
 	var stream stationStream
 	guard, err := newStationStorageGuardFromEnv(r.dataDirectory)
 	if err != nil {
@@ -379,6 +401,12 @@ func (r *Runtime) runNativeMapper(job MapperJob, device SDRDevice, handle *mappe
 		}
 		index, batch := scheduler.pick()
 		label := fmt.Sprintf("Range %d of %d", index+1, len(scheduler.ranges))
+		if config.ScanStrategy == "radio" && radio.hold.frequency != 0 {
+			index = radio.hold.index
+			cursor := scheduler.ranges[index]
+			batch = cursor.batches[cursor.next]
+			label = fmt.Sprintf("Holding %.6f MHz until %s", radio.hold.frequency/1e6, radio.hold.until.Format("15:04:05"))
+		}
 		if hold.frequency != 0 {
 			index = hold.index
 			cursor := scheduler.ranges[index]
@@ -394,7 +422,10 @@ func (r *Runtime) runNativeMapper(job MapperJob, device SDRDevice, handle *mappe
 		start := r.mapperTime()
 		run := &mapperRunContext{Health: &health, WindowIndex: batch.batchIndex, Visit: scheduler.ranges[index].passes, JobID: job.ID, SessionID: sessionID, ReceiverSession: handle.session, Config: config,
 			Tuning: tuning, ConsecutiveFailures: &failures, PreviousCapture: &previous, NativeSchedule: true}
-		if config.ScanStrategy != "" && stationTezuka(device) && os.Getenv("GPSDR_STATION_WINDOWS") == "1" {
+		if stationAudioMode(config.ScanStrategy) {
+			run.Radio = &radio
+			run.RadioIndex = index
+		} else if config.ScanStrategy != "" && stationTezuka(device) && os.Getenv("GPSDR_STATION_WINDOWS") == "1" {
 			run.Stream = &stream
 		}
 		if device.Kind == "Simulator" {
@@ -493,6 +524,9 @@ func (r *Runtime) runNativeMapper(job MapperJob, device SDRDevice, handle *mappe
 			}
 		}
 		advance := evaluated
+		if config.ScanStrategy == "radio" && radio.hold.frequency != 0 {
+			advance = false
+		}
 		if config.ScanStrategy == "hold" {
 			if evaluated {
 				advance = !hold.keep(index, run.Capture.Coverage.Channels, r.mapperTime(), config.MaxHoldSeconds)

@@ -65,10 +65,10 @@ function jobInput() {
   const decoder = strategy ? '' : byId('decoder').value;
   const margin = Number(byId('margin').value);
   return {id: editing, name: byId('name').value.trim(), config: {
-    ...original, scanStrategy:strategy, maxHoldSeconds:strategy === 'hold' ? Number(byId('hold').value) : 0,
+    ...original, scanStrategy:strategy, maxHoldSeconds:['hold','radio'].includes(strategy) ? Number(byId('hold').value) : 0,
     mode:'discovery', timedFT8:decoder === 'ft8', preferredDecoder:decoder === 'ft8' ? '' : decoder,
-    preferredMode:decoder === 'acarsdec' ? 'am' : ['direwolf','multimon-ng'].includes(decoder) ? 'nfm' : 'auto',
-    detectionBandwidthHz:decoder === 'acarsdec' ? 25000 : !original.preferredDecoder ? original.detectionBandwidthHz || 0 : 0, ranges:ranges(), deviceID:byId('device').value,
+    preferredMode:['radio','monitor'].includes(strategy) ? 'nfm' : decoder === 'acarsdec' ? 'am' : ['direwolf','multimon-ng'].includes(decoder) ? 'nfm' : 'auto',
+    detectionBandwidthHz:['radio','monitor'].includes(strategy) ? 12500 : ['radio','monitor'].includes(original.scanStrategy) ? 0 : decoder === 'acarsdec' ? 25000 : !original.preferredDecoder ? original.detectionBandwidthHz || 0 : 0, ranges:ranges(), deviceID:byId('device').value,
     dwellMilliseconds:Number(byId('dwell').value), concurrentChannels:Number(byId('batch').value),
     sampleRateHz:Number(byId('width').value), sensitivity:margin ? 'manual' : 'auto',
     noiseMarginDB:margin, resumeOnRestart:byId('resume').checked,
@@ -85,8 +85,14 @@ function updatePreview() {
   const strategy = byId('strategy').value;
   const timed = !strategy && byId('decoder').value === 'ft8';
   byId('decoder').disabled = Boolean(strategy);
-  byId('holdBox').hidden = byId('hold').disabled = strategy !== 'hold';
+  byId('holdBox').hidden = byId('hold').disabled = !['hold','radio'].includes(strategy);
+  const audio = ['radio','monitor'].includes(strategy);
+  byId('voiceOptions').hidden = !audio;
+  byId('twoMetres').hidden = byId('seventyCm').hidden = strategy !== 'radio';
+  byId('dwell').max = audio ? 250 : 5000;
   byId('modeHint').textContent = strategy === 'fast' ? 'Log power and hits across every window. Sample strong signals for waveform hints. Skip audio and full decoding.' :
+    strategy === 'radio' ? 'Scan a list or range, follow one active channel, then resume after a short pause. A timed-out carrier must clear before it can stop the scan again.' :
+    strategy === 'monitor' ? 'Listen to up to four individual channels at once. All must fit in one tuning window.' :
     strategy === 'hold' ? 'Recheck the whole window until the first active channel clears or time runs out. Logs power and hits.' :
     'Save evidence and try decoders on active channels.';
   if (!strategy && byId('decoder').value.startsWith('p25')) byId('modeHint').textContent = 'Check a known channel for P25 frames. This scan does not follow trunked calls.';
@@ -105,7 +111,7 @@ function updatePreview() {
       const plan = await preview(jobInput());
       if (revision !== previewRevision) return;
       const batches = plan.captureWindows;
-      byId('preview').textContent = plan.totalTargets.toLocaleString() + ' frequencies · ' + batches.toLocaleString() + ' capture windows · up to ' + plan.sampleRateHz/1e6 + ' MS/s';
+      byId('preview').textContent = plan.totalTargets.toLocaleString() + ' frequencies · ' + batches.toLocaleString() + ' capture windows · up to ' + plan.sampleRateHz/1e6 + ' MS/s' + (plan.currentOwner ? ' · In use by ' + plan.currentOwner : '');
     } catch (error) {
       if (revision === previewRevision) byId('preview').textContent = error.message;
     }
@@ -130,6 +136,7 @@ byId('editor').oninput = event => {
   }
   if (event.target.id === 'strategy') {
     const quick = Boolean(event.target.value);
+    if (['radio','monitor'].includes(event.target.value)) byId('dwell').value = 100;
     byId('batch').value = quick ? 4096 : 128;
     if (!quick && Number(byId('dwell').value) < 100) byId('dwell').value = 250;
   }
@@ -216,6 +223,8 @@ setInterval(async () => {
 }, 500);
 
 function showJobs(jobs, forcing) {
+  stationListeningSync(jobs);
+  const voice = j => ['radio','monitor'].includes(j.config.scanStrategy);
   const filter = byId('filter');
   const selected = filter.value;
   if (JSON.stringify(jobs.map(j => [j.id,j.name])) !== filter.dataset.lists) {
@@ -227,7 +236,7 @@ function showJobs(jobs, forcing) {
   byId('count').textContent = running + ' running · ' + jobs.length + ' saved';
   byId('refresh').disabled = running > 0;
   const lists = byId('lists');
-  if (lists.querySelector(':disabled') && !forcing) return;
+  if (!forcing && (lists.querySelector('button:disabled:not(.station-listening button)') || lists.contains(document.activeElement) && document.activeElement.matches('input[type=range]'))) return;
   const expanded = new Set([...lists.querySelectorAll('details[open]')].map(d => d.dataset.job));
   lists.replaceChildren();
   if (!jobs.length) lists.append(element('p','Save your first scan to start monitoring.','muted'));
@@ -238,7 +247,7 @@ function showJobs(jobs, forcing) {
     const radio = devices.find(d => d.id === cfg.deviceID);
     const active = job.state === 'running' || job.state === 'stopping';
     heading.append(element('h3',job.name), element('span', job.state, job.state));
-    card.append(heading,element('small',(radio?.name || cfg.deviceID) + ' · ' + (cfg.timedFT8 ? 'FT8 · 15 s UTC slots' : (cfg.scanStrategy === 'fast' ? 'Fast discovery' : cfg.scanStrategy === 'hold' ? 'Hold ≤ ' + cfg.maxHoldSeconds + ' s' : 'Identify') + ' · ' + cfg.dwellMilliseconds + ' ms' + (cfg.preferredDecoder ? ' · ' + cfg.preferredDecoder : ''))));
+    card.append(heading,element('small',(radio?.name || cfg.deviceID) + ' · ' + (cfg.timedFT8 ? 'FT8 · 15 s UTC slots' : (cfg.scanStrategy === 'radio' ? 'Radio Scan · NFM · hold ≤ ' + cfg.maxHoldSeconds + ' s' : cfg.scanStrategy === 'monitor' ? 'Band Monitor · NFM' : cfg.scanStrategy === 'fast' ? 'Fast discovery' : cfg.scanStrategy === 'hold' ? 'Hold ≤ ' + cfg.maxHoldSeconds + ' s' : 'Identify') + ' · ' + cfg.dwellMilliseconds + ' ms' + (cfg.preferredDecoder ? ' · ' + cfg.preferredDecoder : ''))));
     const segments = cfg.ranges || [cfg];
     const details = element('details','');
     details.dataset.job = job.id;
@@ -253,7 +262,7 @@ function showJobs(jobs, forcing) {
     card.append(details);
     if (active || p.startedAt) {
       const line = element('div', progressText(p, active),'freq');
-      if (active && cfg.scanStrategy === 'hold') line.dataset.holdJob = job.id;
+      if (active && ['hold','radio'].includes(cfg.scanStrategy)) line.dataset.holdJob = job.id;
       card.append(line);
       if (p.captureCoverage) card.append(element('small',p.captureCoverage.outcome + (p.captureCoverage.sampleRateHz ? ' · ' + p.captureCoverage.sampleRateHz/1e6 + ' MS/s' : '') + ' · ' + timestamp(p.captureCoverage.receivedAt)));
     }
@@ -274,6 +283,7 @@ function showJobs(jobs, forcing) {
       }));
     }
     card.append(actions);
+    if (active && voice(job)) card.append(stationListeningControls(job));
     lists.append(card);
   }
 }
@@ -320,7 +330,10 @@ async function records() {
   const rows = page.records.map(record => {
     const row = element('tr','');
     const cell = element('td','');
-    cell.append(button(mhz(record.frequencyHz),() => evidence(record)));
+    const pick = button('+', () => document.dispatchEvent(new CustomEvent('station-pick',{detail:record.frequencyHz})));
+    pick.title='Add this frequency to waterfall picks';
+    pick.setAttribute('aria-label','Pick '+mhz(record.frequencyHz)+' MHz');
+    cell.append(button(mhz(record.frequencyHz),() => evidence(record)),document.createTextNode(' '),pick);
     const identity = element('td',record.name || record.protocolName || record.signalHint || record.modulation || 'Unknown');
     const status = record.identificationVerified ? 'Verified' : record.modelSuggestion ? 'Model suggestion' : record.hits ? 'Unconfirmed' : 'Quiet';
     identity.append(element('div',status,record.identificationVerified ? 'good' : 'muted'));
@@ -395,7 +408,7 @@ byId('decoderPanel').ontoggle = () => {
 };
 async function health() {
   const [ai,disk,analysis] = await Promise.all([api('local-ai'),api('storage'),api('analysis')]);
-  byId('compute').textContent = 'PC inference · ' + (ai.home.state || 'off') + ' · ' + ai.liveAnalysis.modelSuccess + ' live results · ' + (analysis.pending + (ai.remoteQueue?.pending || 0) + (ai.remoteQueue?.retry || 0)) + ' pending';
+  byId('compute').textContent = 'PC inference · ' + (ai.home.state || 'off') + ' · ' + (ai.liveAnalysis.modelSuccess || 0) + ' live results · ' + (analysis.pending + (ai.remoteQueue?.pending || 0) + (ai.remoteQueue?.retry || 0)) + ' pending';
   byId('compute').title = ai.home.note;
   byId('storage').textContent = (disk.totalBytes/1e9).toFixed(2)+' GB used';
 }

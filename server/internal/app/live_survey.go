@@ -36,6 +36,8 @@ const (
 )
 
 type mapperRunContext struct {
+	Radio               *stationRadio
+	RadioIndex          int
 	Health              *stationHealth
 	WindowIndex         int
 	Visit               int
@@ -207,6 +209,13 @@ func surveyCaptureSpec(device SDRDevice, target surveyTarget, sampleRate int) Ca
 }
 
 func mapperBatchSampleRate(device SDRDevice, config MapperConfig, targets []surveyTarget) int {
+	if stationAudioMode(config.ScanStrategy) {
+		rate := min(8_000_000, maximumCaptureRate(device))
+		if device.Kind == "RTL-SDR" {
+			rate = min(rate, 2_400_000)
+		}
+		return compatibleUserSampleRate(device, config.SampleRateHz, rate)
+	}
 	if config.ScanStrategy != "" && config.SampleRateHz == 0 && os.Getenv("GPSDR_STATION_WIDE") == "1" {
 		if device.Kind == "HackRF" && maximumCaptureRate(device) >= 18_000_000 {
 			return 18_000_000
@@ -859,7 +868,7 @@ func (r *Runtime) processSurveyBatch(stop <-chan struct{}, profile ScanProfile, 
 	if !ok {
 		return r.captureFailure(mapperRun, errors.New("Mapper channels do not fit inside the selected receiver bandwidth"))
 	}
-	if mapperRun != nil && mapperRun.NativeSchedule && mapperRun.Config.ScanStrategy != "" {
+	if mapperRun != nil && mapperRun.NativeSchedule && mapperRun.Radio == nil && mapperRun.Config.ScanStrategy != "" {
 		spec = stationShift(spec, device, batch, mapperRun.Visit)
 	}
 	if mapperRun != nil && mapperRun.Tuning != nil {
@@ -881,6 +890,9 @@ func (r *Runtime) processSurveyBatch(stop <-chan struct{}, profile ScanProfile, 
 	capture := captureWindow
 	if mapperRun != nil && mapperRun.Stream != nil {
 		capture = mapperRun.Stream.capture
+	}
+	if mapperRun != nil && mapperRun.Radio != nil {
+		capture = mapperRun.Radio.capture
 	}
 	if r.mapperCapture != nil {
 		capture = r.mapperCapture
@@ -988,7 +1000,9 @@ func (r *Runtime) processSurveyBatch(stop <-chan struct{}, profile ScanProfile, 
 					r.mapper.recordStationHealth(mapperRun)
 				}
 			}
-			hints = stationHints(data, format, spec, definitions, levels, mapperRun.Visit)
+			if mapperRun.Radio == nil {
+				hints = stationHints(data, format, spec, definitions, levels, mapperRun.Visit)
+			}
 		}
 		var quiet []MapperObservation
 		if mapperRun != nil && r.mapper != nil {
@@ -1063,6 +1077,11 @@ func (r *Runtime) processSurveyBatch(stop <-chan struct{}, profile ScanProfile, 
 		}
 		if err := r.commitMapperCoverage(mapperRun, spec, max(0, clock().Sub(batchStart))); err != nil {
 			return r.captureFailure(mapperRun, err)
+		}
+		if keepRunning && mapperRun.Radio != nil && interval.Coverage.Outcome == "evaluated" && !surveyStopped(stop) {
+			if err := mapperRun.Radio.publish(r.audioHub, mapperRun, data, format, spec, clock()); err != nil {
+				return r.captureFailure(mapperRun, err)
+			}
 		}
 		if mapperRun.NativeSchedule && mapperRun.ConsecutiveFailures != nil && keepRunning {
 			if interval.Coverage.Outcome == "evaluated" {

@@ -742,3 +742,9 @@ Opt-in pinned Pluto probing, bounded helper diagnostics, compression
 backpressure and per-run reports have focused test coverage. The eight-hour
 trial and physical recovery checks remain open. See
 [station validation](MAPPER_STATION_VALIDATION.md).
+
+### 2026-12-15 · Listening candidate
+
+[Radio Scan and Band Monitor](MAPPER_LISTENING.md) now share Mapper lists.
+SwiftUI and web builds include waterfall picks and local playback controls.
+Synthetic signal and browser checks do not establish live audio acceptance.

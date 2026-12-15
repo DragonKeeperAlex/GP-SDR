@@ -51,3 +51,18 @@ td:nth-child(2) {overflow-wrap:anywhere}
 #evidence {overflow-wrap:anywhere}
 audio {width:100%}
 @media(max-width:860px){.layout {grid-template-columns:1fr} .bar,main {padding:14px} section {min-width:0} .bar {gap:10px} h1 {font-size:26px} form,article {padding:15px}}
+#waterfallPanel {background:#121c27;border:1px solid var(--line);border-radius:12px;padding:14px 20px;margin-bottom:20px}
+#waterfallPanel summary {color:var(--accent);margin:0;font-weight:600}
+#plot {position:relative;overflow:hidden;border-radius:7px;background:#08121e;margin-top:14px}
+#waterfall {display:block;width:100%;height:clamp(150px,20vw,255px);cursor:crosshair}
+#pins {position:absolute;inset:0;pointer-events:none}
+#pins span {position:absolute;border-left:1px solid #ffe893;top:0;bottom:0}
+#pins b {font:12px ui-monospace,monospace;background:#ffe893;color:#1c2126;padding:2px 4px;border-radius:0 0 4px 0}
+#picked button,.station-listening button[aria-pressed=true] {background:#233e40;color:var(--accent);border-color:#488782}
+#picked:not(:empty),#voiceOptions .actions {margin:12px 0}
+#waterfallPanel .check {margin:0}
+#waterfallPanel .actions {margin-bottom:10px}
+.station-listening {border-top:1px solid var(--line);margin-top:12px}
+.station-listening-mixer input {flex:1;min-width:65px;accent-color:var(--accent);padding:0}
+.station-listening-mixer span {font:13px ui-monospace,monospace}
+#cursor {color:var(--accent)}

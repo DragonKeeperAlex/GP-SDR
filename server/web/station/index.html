@@ -5,7 +5,9 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>GP-SDR · Mapper</title>
 <link rel="stylesheet" href="station.css">
+<script defer src="listen.js"></script>
 <script defer src="station.js"></script>
+<script defer src="waterfall.js"></script>
 </head>
 <body>
 <header><div class="bar">
@@ -23,6 +25,18 @@
 <div id="decoderList"></div>
 <h3>P25 trunking session</h3>
 <div id="p25Health" role="status">Waiting for status…</div></details>
+<details id="waterfallPanel">
+<summary>Band Monitor · Pick channels on the waterfall</summary>
+<div class="heading"><strong id="waterfallSource">Waiting for receiver</strong>
+<div class="actions"><button id="freeze">Freeze</button><button id="clearPins">Clear picks</button></div></div>
+<small>Uses the receiver selected in the editor. Start a scan to see its spectrum. Freeze a window before the sweep moves on.</small>
+<div id="plot"><canvas id="waterfall" width="1600" height="300" aria-label="Latest receiver waterfall. Use the frequency editor for keyboard entry."></canvas><div id="pins"></div></div>
+<div class="heading freq"><span id="low"></span><span id="cursor">Click a peak to select it</span><span id="high"></span></div>
+<div id="picked" class="actions"></div>
+<div class="actions"><button id="monitorPicks" class="primary">Create monitor</button><button id="scanPicks">Create scan list</button>
+<label class="check"><input id="snap" type="checkbox" checked>Snap to channel step</label></div>
+<small id="pickHelp" role="status">Choose up to four peaks for simultaneous audio or more for a scan list. Review before starting. No receiver is retuned by a click.</small>
+</details>
 <div class="layout">
 <aside>
 <form id="editor">
@@ -34,9 +48,11 @@
 <textarea required id="bands" rows="5" spellcheck="false" placeholder="144–148&#10;162.4&#10;450–470"></textarea>
 <small>One per line. Up to 8 ranges or 256 individual channels.</small>
 <label for="strategy">Scan mode</label>
-<select id="strategy"><option value="fast">Fast discovery</option><option value="hold">Hold on signal</option><option value="">Identify and record</option></select>
+<select id="strategy"><option value="fast">Fast discovery</option><option value="radio">Radio Scan · one at a time</option><option value="monitor">Band Monitor · simultaneous</option><option value="hold">Hold on signal</option><option value="">Identify and record</option></select>
 <div id="holdBox" hidden><label for="hold">Maximum hold · seconds</label><input id="hold" type="number" min="1" max="300" required value="15"></div>
 <small id="modeHint"></small>
+<div id="voiceOptions" hidden><div class="actions"><button type="button" id="twoMetres">2 m</button><button type="button" id="seventyCm">70 cm</button><button type="button" id="pickPeaks">Pick peaks</button></div>
+<small>Analog NFM · Audio is off until you click Listen. Logs activity without saving audio. Use a free receiver or stop its existing scan first.</small></div>
 <label for="decoder">Decoder</label>
 <select id="decoder">
 <option value="">Automatic</option>
