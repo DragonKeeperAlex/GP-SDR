@@ -61,6 +61,8 @@ type op25SystemEvidence struct {
 }
 
 type op25ReceiverEvidence struct {
+	Source         uint32   `json:"srcaddr"`
+	Emergency      int      `json:"emergency"`
 	System         string   `json:"system"`
 	Tag            string   `json:"tag"`
 	Freq           float64  `json:"freq"`
@@ -100,28 +102,25 @@ func op25ReceiverConfiguration(config op25Configuration, devices []SDRDevice) []
 // session configuration produces one status snapshot. Never attribute another
 // receiver's control lock to every radio, or promote a held talkgroup to voice.
 func projectOP25Session(configured []P25ReceiverStatus, updates []map[string]json.RawMessage, started, now time.Time) []P25ReceiverStatus {
-	systems := make(map[string]op25SystemEvidence)
+	systems := latestOP25Systems(updates, started, now)
 	channels := make(map[int]op25ReceiverEvidence)
 	for _, update := range updates {
 		var kind string
 		_ = json.Unmarshal(update["json_type"], &kind)
+		if kind != "channel_update" {
+			continue
+		}
 		for key, raw := range update {
 			index, err := strconv.Atoi(key)
-			if err != nil {
+			if err != nil || index < 0 {
 				continue
 			}
-			switch kind {
-			case "trunk_update":
-				var system op25SystemEvidence
-				if json.Unmarshal(raw, &system) == nil && system.System != "" {
-					systems[system.System] = system
-				}
-			case "channel_update":
-				var channel op25ReceiverEvidence
-				if json.Unmarshal(raw, &channel) == nil {
-					channels[index] = channel
-				}
+			var channel op25ReceiverEvidence
+			if json.Unmarshal(raw, &channel) != nil {
+				delete(channels, index)
+				continue
 			}
+			channels[index] = channel
 		}
 	}
 	result := append([]P25ReceiverStatus(nil), configured...)
@@ -141,7 +140,12 @@ func projectOP25Session(configured []P25ReceiverStatus, updates []map[string]jso
 		case channel.Tag == "Control Channel":
 			receiver.Role, receiver.State = "control", "searching"
 			receiver.Note = "Searching control candidates; no recent decoded control messages. Check site, antenna, gain and frequency correction."
-			system := systems[receiver.System]
+			system, present := systems[receiver.System]
+			if !present {
+				receiver.State = "telemetry_unavailable"
+				receiver.Note = "Waiting for system telemetry to confirm control reception."
+				continue
+			}
 			last := time.Unix(0, int64(system.Last*1e9))
 			if system.Active == 1 && system.Freq > 0 && channel.Freq == system.Freq && system.Last > 0 && !last.Before(started) && !last.After(now) && now.Sub(last) <= 10*time.Second {
 				receiver.State, receiver.LastControlAt = "control_locked", &last
@@ -150,7 +154,7 @@ func projectOP25Session(configured []P25ReceiverStatus, updates []map[string]jso
 		case channel.Tag == "Idle":
 			receiver.Role, receiver.State = "idle", "idle"
 			receiver.Note = "Available to the decoder scheduler; no call assigned."
-		case channel.Group != nil && *channel.Group > 0 && channel.HoldGroup == 0 && channel.Freq > 0:
+		case channel.voiceAssignment():
 			receiver.Role, receiver.State = "voice", "following"
 			receiver.TalkgroupID, receiver.TDMASlot = channel.Group, channel.Slot
 			receiver.Note = "Following a voice assignment; decoded audio is separate evidence."
@@ -215,7 +219,34 @@ func summarizeOP25Session(status *P25Status, configured []P25ReceiverStatus, upd
 // system history to claim that the newly assigned control radio decoded it.
 func projectOP25Systems(updates []map[string]json.RawMessage, started, now time.Time) []P25SystemStatus {
 	result := []P25SystemStatus{}
-	seen := map[string]bool{}
+	for _, system := range latestOP25Systems(updates, started, now) {
+		row := P25SystemStatus{System: system.System}
+		last := time.Unix(0, int64(system.Last*1e9))
+		if system.Last > 0 && !last.Before(started) && !last.After(now) {
+			row.LastControlAt = &last
+		}
+		if system.Frequencies != nil {
+			var control, voice uint64
+			for _, frequency := range system.Frequencies {
+				if frequency.Type == "control" {
+					control += frequency.Counter
+				}
+				if frequency.Type == "voice" {
+					voice += frequency.Counter
+				}
+			}
+			row.ControlMessages, row.VoiceUpdates = &control, &voice
+		}
+		result = append(result, row)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].System < result[j].System })
+	return result
+}
+
+// OP25 can include several snapshots in one response. Never let a delayed
+// snapshot or a future timestamp replace valid evidence for this session.
+func latestOP25Systems(updates []map[string]json.RawMessage, started, now time.Time) map[string]op25SystemEvidence {
+	systems := map[string]op25SystemEvidence{}
 	for _, update := range updates {
 		var kind string
 		_ = json.Unmarshal(update["json_type"], &kind)
@@ -227,30 +258,17 @@ func projectOP25Systems(updates []map[string]json.RawMessage, started, now time.
 				continue
 			}
 			var system op25SystemEvidence
-			if json.Unmarshal(raw, &system) != nil || system.System == "" || seen[system.System] {
+			if json.Unmarshal(raw, &system) != nil || system.System == "" {
 				continue
 			}
-			seen[system.System] = true
-			row := P25SystemStatus{System: system.System}
-			last := time.Unix(0, int64(system.Last*1e9))
-			if system.Last > 0 && !last.Before(started) && !last.After(now) {
-				row.LastControlAt = &last
+			at := time.Unix(0, int64(system.Last*1e9))
+			if system.Last <= 0 || at.Before(started) || at.After(now) {
+				system.Last = 0
 			}
-			if system.Frequencies != nil {
-				var control, voice uint64
-				for _, frequency := range system.Frequencies {
-					if frequency.Type == "control" {
-						control += frequency.Counter
-					}
-					if frequency.Type == "voice" {
-						voice += frequency.Counter
-					}
-				}
-				row.ControlMessages, row.VoiceUpdates = &control, &voice
+			if old, ok := systems[system.System]; !ok || system.Last >= old.Last {
+				systems[system.System] = system
 			}
-			result = append(result, row)
 		}
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].System < result[j].System })
-	return result
+	return systems
 }

@@ -18,28 +18,29 @@ import (
 )
 
 type P25Status struct {
-	UncoveredSystems       []string     `json:"uncoveredSystems,omitempty"`
-	Capacity               *P25Capacity `json:"capacity,omitempty"`
-	TaggedTalkgroupAudio   bool         `json:"taggedTalkgroupAudio"`
-	AudioIdentity          string       `json:"audioIdentity,omitempty"`
-	NativeAudioPackets     uint64       `json:"nativeAudioPackets,omitempty"`
-	SuppressedAudioPackets uint64       `json:"suppressedAudioPackets,omitempty"`
-	State                  string       `json:"state"`
-	Engine                 string       `json:"engine"`
-	Executable             *string      `json:"executable"`
-	ProfileID              *string      `json:"profileID"`
-	ConfigPath             *string      `json:"configPath"`
-	APIURL                 *string      `json:"apiURL,omitempty"`
-	Note                   string       `json:"note"`
-	Reception              string       `json:"reception,omitempty"`
-	ControlChannelHz       float64      `json:"controlChannelHz,omitempty"`
-	ControlSource          string       `json:"controlSource,omitempty"`
-	CaptureRateHz          int          `json:"captureRateHz,omitempty"`
-	AudioState             string       `json:"audioState,omitempty"`
-	AudioFrames            uint64       `json:"audioFrames,omitempty"`
-	AudioSampleRateHz      int          `json:"audioSampleRateHz,omitempty"`
-	AudioLastFrameAt       *time.Time   `json:"audioLastFrameAt,omitempty"`
-	FrontendState          string       `json:"frontendState,omitempty"`
+	ControlHealth          []P25ControlHealth `json:"controlHealth,omitempty"`
+	UncoveredSystems       []string           `json:"uncoveredSystems,omitempty"`
+	Capacity               *P25Capacity       `json:"capacity,omitempty"`
+	TaggedTalkgroupAudio   bool               `json:"taggedTalkgroupAudio"`
+	AudioIdentity          string             `json:"audioIdentity,omitempty"`
+	NativeAudioPackets     uint64             `json:"nativeAudioPackets,omitempty"`
+	SuppressedAudioPackets uint64             `json:"suppressedAudioPackets,omitempty"`
+	State                  string             `json:"state"`
+	Engine                 string             `json:"engine"`
+	Executable             *string            `json:"executable"`
+	ProfileID              *string            `json:"profileID"`
+	ConfigPath             *string            `json:"configPath"`
+	APIURL                 *string            `json:"apiURL,omitempty"`
+	Note                   string             `json:"note"`
+	Reception              string             `json:"reception,omitempty"`
+	ControlChannelHz       float64            `json:"controlChannelHz,omitempty"`
+	ControlSource          string             `json:"controlSource,omitempty"`
+	CaptureRateHz          int                `json:"captureRateHz,omitempty"`
+	AudioState             string             `json:"audioState,omitempty"`
+	AudioFrames            uint64             `json:"audioFrames,omitempty"`
+	AudioSampleRateHz      int                `json:"audioSampleRateHz,omitempty"`
+	AudioLastFrameAt       *time.Time         `json:"audioLastFrameAt,omitempty"`
+	FrontendState          string             `json:"frontendState,omitempty"`
 	// ReceiverDeviceIDs is the live P25 assignment, not merely a profile
 	// preference. The web client uses it to avoid rendering controls for a
 	// previously selected receiver after a P25 session has started elsewhere.
@@ -87,6 +88,7 @@ type OP25Manager struct {
 	audioLastAt          time.Time
 	captureRateHz        int
 	op25Calls            map[int]P25ActiveCall
+	controlHealth        map[string]P25ControlHealth
 }
 
 type op25Configuration struct {
@@ -405,6 +407,7 @@ func (m *OP25Manager) startOP25(profile ScanProfile, plan []ReceiverPlanItem, de
 	m.audioFrames, m.audioSamples, m.audioLastAt, m.captureRateHz = 0, 0, time.Time{}, captureRateHz
 	m.taggedTalkgroupAudio = os.Getenv("GPSDR_P25_TAGGED_AUDIO") == "1"
 	m.op25Calls = nil
+	m.controlHealth = nil
 	m.op25Receivers = op25ReceiverConfiguration(config, assignedDevices(plan, devices))
 	m.profile, m.plan, m.devices, m.dataRoot = &profile, append([]ReceiverPlanItem(nil), plan...), append([]SDRDevice(nil), devices...), dataDirectory
 	m.sessionStart = time.Now()
@@ -476,6 +479,8 @@ func (m *OP25Manager) stopProcess() {
 	m.audioSockets = nil
 	m.command, m.done, m.log, m.profileID, m.configPath = nil, nil, nil, nil, nil
 	m.op25Receivers = nil
+	m.controlHealth = nil
+	m.op25Calls = nil
 	m.mu.Unlock()
 	for _, socket := range sockets {
 		_ = socket.Close()
@@ -496,20 +501,39 @@ func (m *OP25Manager) stopProcess() {
 }
 
 func (m *OP25Manager) op25Status() P25Status {
+	status, _ := m.op25Snapshot(false, readOP25Updates)
+	return status
+}
+
+// Poll once per monitor cycle. An assignment can switch between two
+// HTTP requests, so status and call attribution must share the reply.
+func (m *OP25Manager) op25Snapshot(includeCalls bool, read func() []map[string]json.RawMessage) (P25Status, []P25ActiveCall) {
 	m.mu.Lock()
 	observedCommand := m.command
 	m.mu.Unlock()
 	var updates []map[string]json.RawMessage
 	if observedCommand != nil {
-		updates = readOP25Updates()
+		updates = read()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// Stop/restart can happen during the HTTP request. Never project the old
 	// child's observations onto its replacement, and never block Stop on HTTP.
 	if m.command != observedCommand {
-		updates = nil
+		return P25Status{State: "transition", Engine: "OP25", Note: "Decoder session changed during telemetry read."}, nil
 	}
+	now := time.Now()
+	status := m.op25StatusLocked(updates, now)
+	if status.State == "running" && m.engine == "OP25" {
+		m.controlHealthLocked(&status, now, includeCalls)
+	}
+	if includeCalls && status.State == "running" && m.engine == "OP25" {
+		return status, m.op25CallsLocked(updates, now)
+	}
+	return status, nil
+}
+
+func (m *OP25Manager) op25StatusLocked(updates []map[string]json.RawMessage, now time.Time) P25Status {
 	if m.command != nil {
 		select {
 		case <-m.done:
@@ -569,7 +593,7 @@ func (m *OP25Manager) op25Status() P25Status {
 
 		status.FrontendState = p25FrontendState(m.profile, m.plan, m.devices)
 		if len(m.op25Receivers) > 0 {
-			summarizeOP25Session(&status, m.op25Receivers, updates, m.sessionStart, time.Now())
+			summarizeOP25Session(&status, m.op25Receivers, updates, m.sessionStart, now)
 		} else if frequency, ok := op25ControlStatusFromUpdates(updates); ok {
 			status.Reception = "locked"
 			status.ControlChannelHz = frequency

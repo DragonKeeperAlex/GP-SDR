@@ -958,3 +958,11 @@ The [station trial](MAPPER_STATION.md) now includes a SwiftUI client and
 optional dual-device Metal FFT. Offline DSD-FME Phase 1 recovered five
 synthetic group records and no records on silence. This leaves live trunked
 call following, Phase 2 and intelligibility acceptance open.
+
+### December 14 — OP25 monitoring and call boundaries
+
+The [isolated Mapper build](MAPPER_STATION.md) uses one decoder response per
+monitor cycle and exposes per-system lock history. Synthetic telemetry replay
+passed 16 control loss and recovery cycles with two simultaneous stream
+identities and 240 missed polls. RF recovery and intelligible voice remain
+open. No running receiver process or scheduled release was changed.

@@ -233,9 +233,79 @@ struct NewScan: View {
     }
 }
 
+struct P25Session: Decodable {
+    struct Health: Decodable {
+        let system, state: String
+        let losses, recoveries, frequencyChanges: Int
+        let lastLockedHz, lastRecoverySeconds: Double?
+        let lastDecodedAt: String?
+    }
+    struct Receiver: Decodable {
+        let name, system, state: String
+        let streamIndex: Int
+        let frequencyHz: Double?
+        let talkgroupID, tdmaSlot: Int?
+    }
+    let engine, state, note: String
+    let audioState: String?
+    let audioFrames: Int?
+    let controlHealth: [Health]?
+    let receivers: [Receiver]?
+}
+
+struct P25Panel: View {
+    let station: Station
+    @State private var session: P25Session?
+    @State private var unavailable = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment:.leading,spacing:10) {
+                Text("P25 trunking session").font(.headline)
+                if unavailable {
+                    Text("Session status unavailable").foregroundStyle(.orange)
+                } else if let s = session {
+                    Text(s.engine + " · " + s.state).bold()
+                    Text(s.note).foregroundStyle(.secondary)
+                    if s.state == "running" {
+                        Text("Audio · " + (s.audioState ?? "unknown") + " · " + String(s.audioFrames ?? 0) + " frames")
+                    }
+                    ForEach(s.controlHealth ?? [], id: \.system) { h in
+                        Divider()
+                        Text(h.system + " · " + h.state).bold()
+                        Text("Losses \(h.losses) · Recoveries \(h.recoveries) · Channel changes \(h.frequencyChanges)")
+                        if let hz=h.lastLockedHz { Text("Last lock · " + mhz(hz) + " MHz") }
+                        if let at=h.lastDecodedAt { Text("Last decoded · " + at) }
+                        if let seconds=h.lastRecoverySeconds { Text(String(format:"Last recovery · %.1f s",seconds)) }
+                    }
+                    ForEach(s.receivers ?? [], id: \.streamIndex) { rx in
+                        Divider()
+                        Text(rx.name + " · " + rx.system).bold()
+                        Text(rx.state.replacingOccurrences(of:"_",with:" "))
+                        if let hz=rx.frequencyHz { Text(mhz(hz)+" MHz") }
+                        if let tg=rx.talkgroupID { Text("Talkgroup \(tg)") }
+                        if let slot=rx.tdmaSlot { Text("TDMA slot \(slot+1)") }
+                    }
+                } else { ProgressView() }
+            }.frame(maxWidth:.infinity,alignment:.leading).padding()
+        }.frame(width:400,height:310)
+        .task {
+            while !Task.isCancelled {
+                do {
+                    let data = try await station.request("p25/status")
+                    session = try JSONDecoder().decode(P25Session.self,from:data)
+                    unavailable = false
+                } catch { unavailable = true }
+                try? await Task.sleep(nanoseconds:2_500_000_000)
+            }
+        }
+    }
+}
+
 struct MapperView: View {
     @StateObject private var station = Station()
     @State private var create = false
+    @State private var showP25 = false
     @State private var chosen: String?
     @State private var confirmStop = false
 
@@ -333,6 +403,9 @@ struct MapperView: View {
             ToolbarItemGroup {
                 Label(station.online ? "Connected" : "Connecting",systemImage:"circle.fill")
                     .foregroundStyle(station.online ? Color.green : Color.secondary)
+                Button("P25") { showP25.toggle() }
+                    .help("P25 session and control channel status")
+                    .popover(isPresented:$showP25) { P25Panel(station:station) }
                 Button { create=true } label: { Label("New list",systemImage:"plus") }
                     .disabled(!station.online).keyboardShortcut("n")
                 Button { NSWorkspace.shared.open(security.appendingPathComponent("bootstrap.html")) }

@@ -1858,7 +1858,8 @@ func (r *Runtime) p25MonitorLoop(stop <-chan struct{}, profile ScanProfile) {
 	var frames <-chan AudioFrame
 	unsubscribe := func() {}
 	r.op25.mu.Lock()
-	recordPCM := profile.Settings.P25ArchiveCalls && r.op25.engine == "OP25"
+	nativeOP25 := r.op25.engine == "OP25"
+	recordPCM := profile.Settings.P25ArchiveCalls && nativeOP25
 	r.op25.mu.Unlock()
 	recorder := newP25PCMRecorder(r, profile, stop)
 	if recordPCM && r.audioHub != nil {
@@ -1891,16 +1892,29 @@ func (r *Runtime) p25MonitorLoop(stop <-chan struct{}, profile ScanProfile) {
 			recorder.accept(frame)
 		case <-ticker.C:
 			recorder.checkpoint()
-			if status := r.P25Status(); status.State == "error" {
+			var status P25Status
+			var calls []P25ActiveCall
+			var callsErr error
+			if nativeOP25 {
+				status, calls = r.op25.op25Snapshot(true, readOP25Updates)
+				if status.State == "transition" {
+					continue
+				}
+			} else {
+				status = r.P25Status()
+			}
+			if status.State == "error" {
 				note := status.Note
 				if note == "" {
 					note = "OP25 exited unexpectedly."
 				}
-				go func() { r.Stop(); r.setRuntimeError("P25 decoder stopped: " + note) }()
+				go r.stopFailedP25Session(stop, note)
 				return
 			}
 			talkgroups, talkgroupErr := r.op25.Talkgroups()
-			calls, callsErr := r.op25.ActiveCalls()
+			if !nativeOP25 {
+				calls, callsErr = r.op25.ActiveCalls()
+			}
 			if talkgroupErr != nil || callsErr != nil {
 				continue
 			}
@@ -1920,6 +1934,19 @@ func (r *Runtime) p25MonitorLoop(stop <-chan struct{}, profile ScanProfile) {
 			}
 			previous = current
 		}
+	}
+}
+
+// A delayed child exit must never stop the next user-selected profile.
+func (r *Runtime) stopFailedP25Session(stop <-chan struct{}, note string) {
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
+	r.mu.RLock()
+	current := stop != nil && r.stop == stop
+	r.mu.RUnlock()
+	if current {
+		r.stopProfile()
+		r.setRuntimeError("P25 decoder stopped: " + note)
 	}
 }
 

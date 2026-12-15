@@ -348,7 +348,42 @@ byId('refresh').onclick = () => action(async () => {
   showDevices(await api('devices/refresh',{}));
   await refresh();
 });
+let readingP25 = false;
+async function refreshP25() {
+  if (readingP25 || document.hidden || !byId('decoderPanel').open || !byId('login').hidden) return;
+  readingP25 = true;
+  const panel = byId('p25Health');
+  try {
+    const status = await api('p25/status');
+    const lines = [element('div', [status.engine, status.state, status.note].filter(Boolean).join(' · '))];
+    if (status.state === 'running') {
+      lines.push(element('div', 'Audio · ' + (status.audioState || 'unknown') + ' · ' + (status.audioFrames || 0) + ' frames'));
+    }
+    for (const site of status.controlHealth || []) {
+      const details = [site.system, site.state, 'Losses ' + site.losses, 'Recoveries ' + site.recoveries,
+        'Channel changes ' + site.frequencyChanges];
+      if (site.lastLockedHz) details.push('Last lock ' + mhz(site.lastLockedHz) + ' MHz');
+      if (site.lastDecodedAt) details.push(timestamp(site.lastDecodedAt));
+      if (site.recoveries) details.push('Last recovery ' + (site.lastRecoverySeconds || 0).toFixed(1) + ' s');
+      lines.push(element('div', details.join(' · ')));
+    }
+    for (const rx of status.receivers || []) {
+      const details = [rx.name, rx.system, rx.state.replaceAll('_',' ')];
+      if (rx.frequencyHz) details.push(mhz(rx.frequencyHz) + ' MHz');
+      if (rx.talkgroupID) details.push('TG ' + rx.talkgroupID);
+      if (rx.tdmaSlot != null) details.push('TDMA slot ' + (rx.tdmaSlot + 1));
+      lines.push(element('div', details.join(' · '), 'muted'));
+    }
+    panel.replaceChildren(...lines);
+  } catch {
+    panel.textContent = 'P25 session status unavailable';
+  } finally {
+    readingP25 = false;
+  }
+}
+setInterval(refreshP25, 2500);
 byId('decoderPanel').ontoggle = () => {
+  refreshP25();
   if (!byId('decoderPanel').open) return;
   action(async () => {
     const decoders = await api('decoders');

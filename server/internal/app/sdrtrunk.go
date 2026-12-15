@@ -47,8 +47,10 @@ type p25GrantState struct {
 }
 
 type P25ActiveCall struct {
-	Identity     P25CallIdentity `json:"identity,omitempty"`
-	NativeCallID string          `json:"nativeCallID,omitempty"`
+	// An intermittent zero source must not merge two different speakers.
+	lastKnownSource uint32
+	Identity        P25CallIdentity `json:"identity,omitempty"`
+	NativeCallID    string          `json:"nativeCallID,omitempty"`
 	// StreamIndex maps OP25's channel_update key to p25-stream-N audio.
 	StreamIndex  int                `json:"-"`
 	TDMASlot     *int               `json:"tdma_slot,omitempty"`

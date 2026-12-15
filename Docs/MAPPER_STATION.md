@@ -130,3 +130,29 @@ The fixture is processed in memory without opening a receiver. All five
 records were recovered and silence returned zero. The short discovery check
 uses sync only as a candidate. Live RF, Phase 2, trunk follow, audio quality
 and loss-of-control-channel recovery remain unverified.
+
+## OP25 session monitoring
+
+Open **P25** in the Mac client or **Decoder availability** in the browser to
+inspect a running OP25 session. Both views are read-only. Opening either view
+does not start a trunking session, assign receivers or change a Mapper plan.
+
+The monitor reads receiver roles and active calls from one response every
+750 ms. It tracks the last decoded control message, observed control frequency
+changes, losses and recoveries for each configured system. A loss requires
+a previous lock and a searching receiver with more than ten seconds since
+the last confirmed control decode. Missing telemetry alone does not count
+as a loss. The recovery timer starts at the first observed loss. It measures
+time until fresh lock evidence reaches the monitor, excluding the initial
+ten-second threshold. OP25 handles tuning and reacquisition.
+
+The call tracker keeps site identity across brief gaps, expires unrefreshed
+assignments after two seconds and rejects contradictory receiver and network
+identifiers. Slot numbers in the UI are one-based. Raw OP25 slots are 0 and 1.
+A decoder exit from an old profile cannot stop the replacement profile.
+
+Run `go -C server test ./internal/app -run TestOP25FourHourReplay -v` for a
+deterministic replay of 19,200 synthetic telemetry snapshots, including 240
+missed polls, 16 outages and two concurrent voice assignments. This tests
+metadata handling. It does not exercise RF demodulation, decoded PCM,
+actual elapsed uptime or intelligibility.
