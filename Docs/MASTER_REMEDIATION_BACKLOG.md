@@ -978,3 +978,10 @@ returned five expected records and zero on silence. No live P25 acceptance.
 See [station validation](MAPPER_STATION_VALIDATION.md) for limits, storage
 settings, benchmark evidence and next acceptance steps. Original service
 was left in place. The final storage refactor was retested offline.
+
+### 2026-12-15 · RF-09, MAP-09, MAP-11 still open
+
+One isolated run stopped after Pluto stream EOF. Local Terminal replacement
+started at 00:14 PST. See [station validation](MAPPER_STATION_VALIDATION.md).
+The compression queue and bounded stream diagnostics are separate from
+the running build. No automatic deletion or production service change.

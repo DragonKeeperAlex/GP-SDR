@@ -254,10 +254,22 @@ func discoverSoapy() []SDRDevice {
 	// Tezuka network discovery may take several seconds while mDNS and libiio
 	// settle, especially when the same board also advertises a USB URI.
 	output, _ := runTool(tool, []string{"--find"}, 12*time.Second)
-	blocks := strings.Split(output, "Found device")
+	return soapyDevices(output, func(args string) (string, error) {
+		return runTool(tool, []string{"--probe=" + args}, 15*time.Second)
+	})
+}
+
+// Direct probing is opt-in. Discovery broadcasts can miss an Ethernet
+// receiver even when its configured address is reachable.
+func soapyDevices(output string, probeDevice func(string) (string, error)) []SDRDevice {
+	blocks := strings.Split(output, "Found device")[1:]
+	pinned := preferredPlutoURI() != "" && os.Getenv("GPSDR_PLUTO_DRIVER") == "tezuka"
+	if pinned {
+		blocks = append([]string{"driver = tezuka"}, blocks...)
+	}
 	probed := make(map[string]bool)
 	items := make([]SDRDevice, 0)
-	for index, block := range blocks[1:] {
+	for index, block := range blocks {
 		driver := firstValue("driver =", block)
 		if driver == "" {
 			driver = "soapy"
@@ -289,7 +301,17 @@ func discoverSoapy() []SDRDevice {
 			if uri != "" && probed[probeArgs] {
 				continue
 			}
-			probe, _ := runTool(tool, []string{"--probe=" + probeArgs}, 15*time.Second)
+			if pinned && index > 0 {
+				continue
+			}
+			probe, probeErr := probeDevice(probeArgs)
+			if pinned {
+				serial = firstValue("hw_serial=", probe)
+				rx, _ := parseSoapyChannelCounts(probe)
+				if probeErr != nil || serial == "" || rx < 1 {
+					continue
+				}
+			}
 			if !strings.Contains(probe, "Device identification") {
 				continue
 			}

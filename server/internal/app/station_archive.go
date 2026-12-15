@@ -37,7 +37,9 @@ func compressStationFile(path string) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	writer, _ := gzip.NewWriterLevel(f, gzip.BestSpeed)
+	// Level 4 reduced both observation and coverage archives on the
+	// station replay without changing the JSONL or gzip reader contract.
+	writer, _ := gzip.NewWriterLevel(f, 4)
 	digest := sha256.New()
 	size, err := io.Copy(io.MultiWriter(writer, digest), in)
 	if err = errors.Join(err, writer.Close(), f.Sync(), f.Close()); err != nil {
@@ -138,20 +140,34 @@ func sealStationCoverage(parent string, threshold, tail int64) (string, error) {
 	return sealed, nil
 }
 
-// Never delay the next capture waiting for compression. A saturated
-// compressor leaves a complete ordinary JSONL archive.
-var stationCompressionSlots = make(chan struct{}, 2)
+// Queue filenames only. At most two files are being compressed and up
+// to eight more can wait without blocking a receiver on disk throughput.
+// Interrupted or excess work remains readable as ordinary JSONL.
+type stationCompressor struct {
+	slots    chan struct{}
+	pending  chan struct{}
+	compress func(string) error
+}
 
-func queueStationCompression(path string) {
+var stationArchives = stationCompressor{slots: make(chan struct{}, 2), pending: make(chan struct{}, 10), compress: compressStationFile}
+
+func (c *stationCompressor) enqueue(path string) bool {
 	select {
-	case stationCompressionSlots <- struct{}{}:
+	case c.pending <- struct{}{}:
 		go func() {
-			defer func() { <-stationCompressionSlots }()
-			if err := compressStationFile(path); err != nil {
+			c.slots <- struct{}{}
+			defer func() { <-c.slots; <-c.pending }()
+			if err := c.compress(path); err != nil {
 				log.Printf("Station compression: %v", err)
 			}
 		}()
+		return true
 	default:
-		log.Print("Station compression busy, keeping uncompressed archive")
+		return false
+	}
+}
+func queueStationCompression(path string) {
+	if !stationArchives.enqueue(path) {
+		log.Print("Station compression queue full, keeping uncompressed archive")
 	}
 }

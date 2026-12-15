@@ -4,8 +4,45 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strings"
 	"time"
+	"unicode"
 )
+
+// Keep only the latest helper diagnostics. A healthy stream can run for
+// days, and an error at shutdown is usually more useful than startup text.
+// Read only after cmd.Wait has joined the stderr copier.
+type stationDiagnostic []byte
+
+func (d *stationDiagnostic) Write(p []byte) (int, error) {
+	const limit = 2048
+	n := len(p)
+	if n >= limit {
+		*d = append((*d)[:0], p[n-limit:]...)
+	} else {
+		if excess := len(*d) + n - limit; excess > 0 {
+			*d = (*d)[:copy(*d, (*d)[excess:])]
+		}
+		*d = append(*d, p...)
+	}
+	return n, nil
+}
+func (s *stationStream) failed(err error) error {
+	tail, _ := s.cmd.Stderr.(*stationDiagnostic)
+	s.close()
+	if tail != nil {
+		detail := strings.TrimSpace(strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) {
+				return ' '
+			}
+			return r
+		}, string(*tail)))
+		if detail != "" {
+			return fmt.Errorf("Pluto window failed: %w (%s)", err, detail)
+		}
+	}
+	return fmt.Errorf("Pluto window failed (requires gpsdr-soapy 5): %w", err)
+}
 
 // A single native job owns both pipes. Only reuse a helper with identical
 // gain, correction, rate and filter settings. Retuning is request driven.
@@ -40,6 +77,7 @@ func (s *stationStream) capture(device SDRDevice, spec CaptureSpec, d time.Durat
 			return nil, "", err
 		}
 		cmd := exec.Command(def.Executable, append(def.Arguments, "--windows", "1")...)
+		cmd.Stderr = new(stationDiagnostic)
 		in, err := cmd.StdinPipe()
 		if err != nil {
 			return nil, "", err
@@ -59,8 +97,7 @@ func (s *stationStream) capture(device SDRDevice, spec CaptureSpec, d time.Durat
 	samples := int64(spec.SampleRateHz) * int64(d/time.Millisecond) / 1000
 	data := make([]byte, samples*2)
 	if _, err := fmt.Fprintln(s.in, spec.CenterFrequencyHz, samples); err != nil {
-		s.close()
-		return nil, "", err
+		return nil, "", s.failed(err)
 	}
 	done := make(chan error, 1)
 	go func() { _, err := io.ReadFull(s.out, data); done <- err }()
@@ -71,8 +108,7 @@ func (s *stationStream) capture(device SDRDevice, spec CaptureSpec, d time.Durat
 		if err == nil {
 			return data, ComplexSigned8, nil
 		}
-		s.close()
-		return nil, "", fmt.Errorf("Pluto window failed (requires gpsdr-soapy 5): %w", err)
+		return nil, "", s.failed(err)
 	case <-stop:
 	case <-timer.C:
 	}

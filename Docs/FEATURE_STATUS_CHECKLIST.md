@@ -735,3 +735,10 @@ slot passed on an isolated build. Metal FFT correctness passed on both
 sample rates. Noise-floor recovery and quota behavior have synthetic
 coverage. Sustained reception, archive retention and live P25 remain open.
 See [station validation](MAPPER_STATION_VALIDATION.md). No release change.
+
+### 2026-12-15 · Station follow-up
+
+Opt-in pinned Pluto probing, bounded helper diagnostics, compression
+backpressure and per-run reports have focused test coverage. The eight-hour
+trial and physical recovery checks remain open. See
+[station validation](MAPPER_STATION_VALIDATION.md).

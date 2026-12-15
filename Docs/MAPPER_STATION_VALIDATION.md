@@ -73,3 +73,33 @@ per-run logs, free-space monitoring and a clean stop check. Verify recovery
 against measured RF, test archived-data restoration and validate P25 on a
 known live source. Restore waterfalls and band monitors after these checks
 using the same samples as the scanner to avoid receiver contention.
+
+## December 15 follow-up
+
+The Mac Pro could reach the Pluto by IP even when an unattended launch
+missed the board. With GPSDR_PLUTO_DRIVER=tezuka and GPSDR_PLUTO_URI
+pointing to its Ethernet address, use one direct probe, require a valid
+serial and receive channel, and keep unrelated Soapy devices. This option
+targets one pinned board. It cannot restore a lost network connection.
+
+A detached diagnostic run lost Pluto after its SSH session ended. Its
+runner stopped the other receiver and logged the failed result separately.
+The replacement eight-hour run began at 00:14:26 PST in local Terminal,
+using the direct probe on top of 5f9801b, the existing level-1 compressor,
+a 40 GB journal stop threshold and an isolated loopback listener. No
+completion claim. Do not close the test window or start a competing scan.
+
+Scripts/mapper_soak_report.py reads an isolated trial directory containing
+status.jsonl and data/Data after the runner records exit. It writes
+summary.json and frequencies.csv without replacing existing files. It counts
+capture IDs once per job and outcome and reports duplicate intervals.
+Check warning and stall counts and the deadline alongside clean_stop.
+The report was tested on an interrupted run and a split compressed fixture
+with an overlapping interval.
+
+Changes built separately from the running trial retain a bounded helper
+error tail and queue up to ten archive paths with two active workers.
+Unqueued files stay intact as JSONL. On two saved samples the level-4
+gzip output was 5,123,995 and 2,551,069 bytes versus 5,874,061 and
+2,786,986 bytes at level 1. This is an 11.4% combined reduction on that
+sample. Higher compression costs CPU and needs a sustained station test.
