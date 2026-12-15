@@ -21,7 +21,7 @@ and its receiver assignments separate.
 
 | Mode | What happens after a hit |
 | --- | --- |
-| Fast discovery | Save power and noise measurements, then advance. Audio, demodulation and inference are skipped. |
+| Fast discovery | Save power and noise measurements, then advance. Up to two strong peaks receive short waveform checks. Audio recording, full decoding and model inference are skipped. |
 | Hold on signal | Keep checking the same window until the first detected channel clears or its timer expires. Other active channels cannot extend the timer. |
 | Identify and record | Use the evidence and decoder pipeline. Select FT8 with one native HackRF USB dial frequency for timed listening via WSJT-X jt9. |
 
@@ -66,8 +66,8 @@ Allow extra room for checks, temporary files and snapshots.
 The wide detector processes 50% overlapping Hann windows across the full
 buffer. It uses a 16,384-point FFT at high rates and merges per-worker peak
 power. Each receiver can use up to half of Go's available logical processors,
-subject to the number of frames. No GPU backend is enabled. Decoder and remote
-model work stay outside the power-only path.
+subject to the number of frames. To enable optional GPU processing on macOS,
+build the receiver service with CGO_ENABLED=1 and the metal build tag.
 
 ## Acceptance limits
 
@@ -93,3 +93,40 @@ range. Two separate FT8 slots on 7.074 MHz produced 13 decoded messages.
 No frames were confirmed during the short ACARS, APRS and ADS-B checks.
 Two live observation rollovers each reduced about 67 MB to about 6 MB.
 The short runs do not establish round-the-clock reliability.
+
+## Native Mac interface and Metal
+
+Run `Scripts/build_mapper_app.sh` on macOS 13 or later to build the SwiftUI
+client. Set `ARCH=x86_64` for an Intel target. The trial client connects to
+the existing service at 127.0.0.1 port 8076. It expects the local token in
+`~/GP-SDR-runtime/mapper-trial-1214/security` and uses the existing Desktop
+station launcher when the server is offline. This client is specific to the
+trial layout. Closing it leaves the service running. The Safari toolbar
+button opens the authenticated web console. Saved lists are shared.
+
+Build the optional Metal server from the repository root with
+`CGO_ENABLED=1 go -C server build -tags metal -o ../build/station/gpsdr-mapper .`.
+Set `GPSDR_METAL=1` when launching. The 16,384-point signed IQ path uses up
+to two GPU queues. Busy devices, oversized captures, unsupported formats and
+initialization failures use the CPU path. Run
+`GPSDR_TEST_METAL=1 go -C server test -tags metal ./internal/app -run TestStationMetal -v`
+on each target. The Mac Pro's two D500s and the M3 Pro passed the synthetic
+comparison. A warm 32 MS/s, 40 ms buffer took about 3.4 ms on the D500
+versus 25.9 ms on the Mac Pro CPU in this trial. These are detector timings,
+not end-to-end scan rates.
+
+## P25 evidence
+
+In Identify and record, select P25 Phase 1 for a known conventional channel.
+The P25 Phase 2 option selects the decoder mode only. Following talkgroup
+assignments requires a separate trunking session. The full trunking workspace
+is absent from this interface. Decoder availability indicates installation.
+
+The station tests use a local OP25 fixture of five Phase 1 group link-control
+records with group 1234 and source 5678. Set GPSDR_TEST_P25_DIBITS to its
+one-dibit-per-byte file and GPSDR_HELPERS to the directory containing
+dsd-fme. Run `go -C server test ./internal/app -run TestStationP25 -v`.
+The fixture is processed in memory without opening a receiver. All five
+records were recovered and silence returned zero. The short discovery check
+uses sync only as a candidate. Live RF, Phase 2, trunk follow, audio quality
+and loss-of-control-channel recovery remain unverified.

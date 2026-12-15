@@ -580,11 +580,42 @@ var decoderColorCodePattern = regexp.MustCompile(`(?i)\b(?:color\s*code|cc)\s*[:
 var decoderTalkgroupPattern = regexp.MustCompile(`(?i)\b(?:tgt|tg|talkgroup)\s*[:=#-]?\s*(\d{1,8})\b`)
 var decoderSourcePattern = regexp.MustCompile(`(?i)\b(?:src|source)\s*[:=#-]?\s*(\d{1,8})\b`)
 
+// DSD-FME AW reports P25 Phase 1 link control on the line after
+// the colored sync header. Require both the header and a complete group
+// voice record. A sync, NAC or unassociated group line alone proves nothing.
+var dsdColor = regexp.MustCompile("\x1b" + `\[[0-9;]*m`)
+var p25LinkHeader = regexp.MustCompile(`(?i)^(?:\d\d:\d\d:\d\d\s+)?Sync:\s*[+-]P25p1\s+NAC/CC:\s*([0-9a-f]{3});\s*LDU1$`)
+var p25LinkGroup = regexp.MustCompile(`(?i)^Group Voice Channel User\s*-\s*Group\s+(\d{1,5})\s+Source\s+(\d{1,8})$`)
+var p25Failed = regexp.MustCompile(`(?i)\b(?:invalid|failed|failure|uncorrectable|err|error|bad crc|crc fail|sync loss)\b`)
+
 func parseTextDecoderOutput(decoderID, output string) []DecoderMessage {
+	if decoderID == "dsd-fme" {
+		output = dsdColor.ReplaceAllString(output, "")
+	}
+	pendingNAC := ""
 	lines := strings.Split(strings.ReplaceAll(output, "\r", "\n"), "\n")
 	result := make([]DecoderMessage, 0)
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
+		if decoderID == "dsd-fme" {
+			if line == "" {
+				continue
+			}
+			previous := pendingNAC
+			pendingNAC = ""
+			if header := p25LinkHeader.FindStringSubmatch(line); header != nil {
+				pendingNAC = header[1]
+				continue
+			}
+			if group := p25LinkGroup.FindStringSubmatch(line); previous != "" && group != nil {
+				tg, _ := strconv.Atoi(group[1])
+				src, _ := strconv.Atoi(group[2])
+				if tg < 1 || tg > 65535 || src < 1 || src > 16777215 {
+					continue
+				}
+				line = fmt.Sprintf("P25 Phase 1 NAC: %s TG: %d SRC: %d", previous, tg, src)
+			}
+		}
 		match := decoderProtocolPattern.FindString(line)
 		if line == "" || match == "" || !decoderLineIsEvidence(decoderID, line) {
 			continue
@@ -616,6 +647,9 @@ func decoderLineIsEvidence(decoderID, line string) bool {
 	case "multimon-ng":
 		return multimonPOCSAG.MatchString(line) || multimonFLEX.MatchString(line) || multimonFLEXPipe.MatchString(line) || multimonAFSK.MatchString(line)
 	case "dsd-fme":
+		if p25Failed.MatchString(line) {
+			return false
+		}
 		lower := strings.ToLower(strings.TrimSpace(line))
 		for _, marker := range []string{"decoding ", "decoder options", "enabled protocols", "slot voice preference"} {
 			if strings.Contains(lower, marker) {

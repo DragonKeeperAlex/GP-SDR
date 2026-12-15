@@ -18,6 +18,9 @@
 <p id="error" role="alert" hidden></p>
 <div id="station" hidden>
 <div class="heading"><h1>Mapper</h1><button id="refresh">Refresh receivers</button></div>
+<details id="decoderPanel"><summary>Decoder availability</summary>
+<small>Installed tools are listed separately from confirmed signals. P25 trunk following uses a separate session.</small>
+<div id="decoderList"></div></details>
 <div class="layout">
 <aside>
 <form id="editor">
@@ -36,6 +39,11 @@
 <select id="decoder">
 <option value="">Automatic</option>
 <option value="ft8">FT8 · timed HackRF listen</option>
+<option value="p25p1">P25 Phase 1 · conventional</option>
+<option value="p25p2">P25 Phase 2 · frame check</option>
+<option value="dsd-fme">Digital voice · automatic</option>
+<option value="dmr">DMR</option><option value="nxdn">NXDN</option>
+<option value="d-star">D-STAR</option><option value="ysf">YSF</option><option value="m17">M17</option>
 <option value="direwolf">APRS / AX.25 · Dire Wolf</option>
 <option value="acarsdec">ACARS</option>
 <option value="multimon-ng">Multimon · paging / AFSK</option>

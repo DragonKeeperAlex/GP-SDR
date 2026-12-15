@@ -57,7 +57,10 @@ func (state *streamingDemodulator) Demodulate(data []byte, format SampleFormat, 
 	if mode == "auto" || mode == "" {
 		mode = "nfm"
 	}
-	if mode != "nfm" && mode != "wfm" && mode != "fm" && mode != "am" {
+	if mode == "discriminator" {
+		outputRate = 48000
+	}
+	if mode != "discriminator" && mode != "nfm" && mode != "wfm" && mode != "fm" && mode != "am" {
 		return DemodulationResult{}, errors.New("built-in DSP supports AM, NFM, and WFM")
 	}
 	if !state.initialized || state.mode != mode || state.rate != inputRate || state.offset != offsetHz || state.format != format {
@@ -73,6 +76,9 @@ func (state *streamingDemodulator) Demodulate(data []byte, format SampleFormat, 
 		channelRate = 240_000
 	} else if mode == "am" {
 		channelRate = 64_000
+	}
+	if mode == "discriminator" {
+		channelRate = 48000
 	}
 	iqDecimation := inputRate / channelRate
 	if iqDecimation < 1 {
@@ -156,7 +162,7 @@ func (state *streamingDemodulator) Demodulate(data []byte, format SampleFormat, 
 		audioCount++
 		if audioCount >= audioDecimation {
 			sample := audioAccumulator / float64(audioCount)
-			if mode != "am" {
+			if mode != "am" && mode != "discriminator" {
 				filtered += deemphasisAlpha * (sample - filtered)
 				// A wideband scan can encounter paging, digital, or over-deviated
 				// activity that is initially treated as NFM. The discriminator may

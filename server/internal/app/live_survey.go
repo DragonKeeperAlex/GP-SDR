@@ -36,6 +36,7 @@ const (
 )
 
 type mapperRunContext struct {
+	Visit               int
 	Stream              *stationStream
 	Failure             error
 	ReceiverSession     string
@@ -964,6 +965,10 @@ func (r *Runtime) processSurveyBatch(stop <-chan struct{}, profile ScanProfile, 
 			mapperRun.Capture.Error = spectrumErr.Error()
 		}
 	} else {
+		var hints map[int]string
+		if quick {
+			hints = stationHints(data, format, spec, definitions, levels, mapperRun.Visit)
+		}
 		var quiet []MapperObservation
 		if mapperRun != nil && r.mapper != nil {
 			quiet = make([]MapperObservation, 0, min(len(batch.Targets), mapperQuietWriteLimit))
@@ -994,6 +999,9 @@ func (r *Runtime) processSurveyBatch(stop <-chan struct{}, profile ScanProfile, 
 				quiet = append(quiet, newMapperObservation(mapperRun.JobID, device.ID, mapperRun.Config,
 					target.FrequencyHz, active, level.SignalDB, level.NoiseDB, "", "", "", "", capture,
 					surveyDetectorBandwidth(target, capture.SampleRateHz)))
+				if active {
+					quiet[len(quiet)-1].SignalHint = hints[index]
+				}
 				if len(quiet) == cap(quiet) && !flushQuiet() {
 					keepRunning = false
 					break
@@ -1120,9 +1128,38 @@ func (r *Runtime) processSurveyTargetCapture(stop <-chan struct{}, profile ScanP
 	result := DemodulationResult{}
 	if !deferredArchive {
 		var err error
-		result, err = DemodulateIQ(data, format, rate, target.FrequencyHz-float64(spec.CenterFrequencyHz), demodulationMode)
+		audioMode := demodulationMode
+		// DSD needs flat discriminator baseband, without speech de-emphasis.
+		if mapperRun != nil && canonicalDecoderID(stringValue(target.Decoder)) == "dsd-fme" {
+			audioMode = "discriminator"
+		}
+		result, err = DemodulateIQ(data, format, rate, target.FrequencyHz-float64(spec.CenterFrequencyHz), audioMode)
 		if err != nil {
 			return r.captureFailure(mapperRun, err)
+		}
+	}
+	if mapperRun != nil && !deferredArchive {
+		switch stringValue(target.Decoder) {
+		case "dsd-fme":
+			if p25Sync(result.Audio, result.AudioRateHz) {
+				target.Decoder = optionalString("p25p1")
+			}
+		case "":
+			// A C4FM signal can look like NFM to the broad classifier. Check
+			// the raw phase discriminator before committing a voice-only label.
+			if mapperRun.Config.PreferredMode == "auto" && target.BandwidthHz >= 10000 && target.BandwidthHz <= 25000 && level.SignalDB-level.NoiseDB >= 10 {
+				preview := data[:min(len(data), rate)]
+				flat, err := DemodulateIQ(preview, format, rate, target.FrequencyHz-float64(spec.CenterFrequencyHz), "discriminator")
+				if err == nil && p25Sync(flat.Audio, flat.AudioRateHz) {
+					if len(preview) < len(data) {
+						flat, err = DemodulateIQ(data, format, rate, target.FrequencyHz-float64(spec.CenterFrequencyHz), "discriminator")
+					}
+					if err == nil {
+						target.Decoder = optionalString("p25p1")
+						result = flat
+					}
+				}
+			}
 		}
 	}
 	margin := profile.Settings.NoiseMarginDB

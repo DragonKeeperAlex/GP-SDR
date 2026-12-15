@@ -82,6 +82,7 @@ type MapperConfig struct {
 }
 
 type MapperFrequencyRecord struct {
+	SignalHint              string               `json:"signalHint,omitempty"`
 	LastObservationSequence uint64               `json:"lastObservationSequence,omitempty"`
 	ID                      string               `json:"id,omitempty"`
 	ScopeVersion            int                  `json:"scopeVersion,omitempty"`
@@ -530,7 +531,7 @@ func validateMapperScanConfig(config MapperConfig) (MapperConfig, error) {
 		config.PreferredDecoder = ""
 	}
 	if config.PreferredDecoder != "" {
-		known := map[string]bool{"direwolf": true, "dsd-fme": true, "dmr": true, "nxdn": true, "d-star": true, "ysf": true, "m17": true,
+		known := map[string]bool{"direwolf": true, "dsd-fme": true, "p25": true, "p25p1": true, "p25p2": true, "p25 phase 1": true, "p25 phase 2": true, "dmr": true, "nxdn": true, "d-star": true, "ysf": true, "m17": true,
 			"rtl-433": true, "dump1090": true, "multimon-ng": true, "acarsdec": true, "ais": true}
 		if !known[config.PreferredDecoder] {
 			return config, errors.New("Mapper decoder is not supported")
@@ -1197,6 +1198,9 @@ func (m *MapperManager) applyObservationLocked(ob MapperObservation) {
 		// Raw detections are measurements and provisional labels. A valid
 		// decode supplies the record identity while later hits still count.
 		if !mapperRecordDecoderConfirmed(record) {
+			if ob.SignalHint != "" {
+				record.SignalHint = ob.SignalHint
+			}
 			if modulation != "" {
 				record.Modulation = modulation
 			}

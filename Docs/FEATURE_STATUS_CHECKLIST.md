@@ -712,3 +712,10 @@ See the [isolated receive trial](MAPPER_STATION.md) for measured dual-radio
 discovery, timed hold release, FT8 decoding and journal rollover. Extended
 operation, receiver recovery, power loss and passband calibration remain open.
 No broader release acceptance changes.
+
+### December 14 — native Mapper and P25 follow-up
+
+The [station trial](MAPPER_STATION.md) now includes a SwiftUI client and
+optional dual-device Metal FFT. Offline DSD-FME Phase 1 recovered five
+synthetic group records and no records on silence. This leaves live trunked
+call following, Phase 2 and intelligibility acceptance open.

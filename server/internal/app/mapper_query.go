@@ -178,7 +178,7 @@ func (m *MapperManager) QueryRecords(q MapperRecordQuery) (MapperRecordPage, err
 			continue
 		}
 		if needle != "" {
-			hay := strings.ToLower(fmt.Sprintf("%.0f %.6f %s %s %s %s %s %s %s %s %s %v", r.FrequencyHz, r.FrequencyHz/1e6, r.Name, r.ProtocolName, r.Modulation, r.IdentificationSource, r.VerificationReason, r.CandidateDecoder, r.DetectionEvidence, r.AnalysisSummary, r.LastTranscript, r.Callsigns))
+			hay := strings.ToLower(fmt.Sprintf("%.0f %.6f %s %s %s %s %s %s %s %s %s %v", r.FrequencyHz, r.FrequencyHz/1e6, r.Name+" "+r.SignalHint, r.ProtocolName, r.Modulation, r.IdentificationSource, r.VerificationReason, r.CandidateDecoder, r.DetectionEvidence, r.AnalysisSummary, r.LastTranscript, r.Callsigns))
 			if !strings.Contains(hay, needle) {
 				continue
 			}

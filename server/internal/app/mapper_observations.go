@@ -12,6 +12,7 @@ import (
 )
 
 type MapperObservation struct {
+	SignalHint    string               `json:"signalHint,omitempty"`
 	CaptureID     string               `json:"captureID,omitempty"`
 	BandwidthHz   float64              `json:"bandwidthHz,omitempty"`
 	SampleCount   int                  `json:"sampleCount,omitempty"`

@@ -2,8 +2,10 @@ package app
 
 import (
 	"errors"
+	"gpsdr.local/gpsdr/internal/metalfft"
 	"math"
 	"math/cmplx"
+	"os"
 	"runtime"
 	"sync"
 	"time"
@@ -35,6 +37,11 @@ func stationSpectrum(data []byte, format SampleFormat, sampleRate int, center fl
 	plan := &detectorFFT
 	if sampleRate >= 16_000_000 && len(data) >= 32768 {
 		plan = &wideDetector
+		if format == ComplexSigned8 && os.Getenv("GPSDR_METAL") == "1" {
+			if peaks := metalfft.Peaks(data); peaks != nil {
+				return spectrumLevels(peaks, sampleRate, center, channels), nil
+			}
+		}
 	}
 	workers := max(1, runtime.GOMAXPROCS(0)/2)
 	return spectrumPlan(data, format, sampleRate, center, channels, plan, plan.transform, workers)
@@ -87,6 +94,10 @@ func spectrumPlan(data []byte, format SampleFormat, sampleRate int, centerFreque
 			accumulated[i] = max(accumulated[i], v)
 		}
 	}
+	return spectrumLevels(accumulated, sampleRate, centerFrequency, channels), nil
+}
+func spectrumLevels(accumulated []float64, sampleRate int, centerFrequency float64, channels []ChannelDefinition) map[string]ChannelSpectrumLevel {
+	fftSize := len(accumulated)
 	binWidth := float64(sampleRate) / float64(fftSize)
 	levels := make(map[string]ChannelSpectrumLevel, len(channels))
 	for _, channel := range channels {
@@ -123,7 +134,7 @@ func spectrumPlan(data []byte, format SampleFormat, sampleRate int, centerFreque
 		levels[channel.ID] = ChannelSpectrumLevel{SignalDB: 10 * math.Log10(math.Max(signalPower, 1e-15)),
 			NoiseDB: 10 * math.Log10(math.Max(noisePower, 1e-15)), PeakDB: 10 * math.Log10(math.Max(peakPower, 1e-15))}
 	}
-	return levels, nil
+	return levels
 }
 
 func BuildSpectrumSnapshot(spec CaptureSpec, data []byte, format SampleFormat) (SpectrumSnapshot, error) {

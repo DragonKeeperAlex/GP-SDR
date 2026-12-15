@@ -391,7 +391,7 @@ func (r *Runtime) runNativeMapper(job MapperJob, device SDRDevice, handle *mappe
 		r.mapper.BeginJobBatch(job.ID, sessionID, batch.batchIndex, scheduler.totalBatches, batch.targetIndex, scheduler.totalTargets,
 			frequencies, label, 0)
 		start := r.mapperTime()
-		run := &mapperRunContext{JobID: job.ID, SessionID: sessionID, ReceiverSession: handle.session, Config: config,
+		run := &mapperRunContext{Visit: scheduler.ranges[index].passes, JobID: job.ID, SessionID: sessionID, ReceiverSession: handle.session, Config: config,
 			Tuning: tuning, ConsecutiveFailures: &failures, PreviousCapture: &previous, NativeSchedule: true}
 		if config.ScanStrategy != "" && stationTezuka(device) && os.Getenv("GPSDR_STATION_WINDOWS") == "1" {
 			run.Stream = &stream

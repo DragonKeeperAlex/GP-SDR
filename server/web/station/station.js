@@ -86,9 +86,10 @@ function updatePreview() {
   const timed = !strategy && byId('decoder').value === 'ft8';
   byId('decoder').disabled = Boolean(strategy);
   byId('holdBox').hidden = byId('hold').disabled = strategy !== 'hold';
-  byId('modeHint').textContent = strategy === 'fast' ? 'Log power and hits across every window. Skip audio and decoding for speed.' :
+  byId('modeHint').textContent = strategy === 'fast' ? 'Log power and hits across every window. Sample strong signals for waveform hints. Skip audio and full decoding.' :
     strategy === 'hold' ? 'Recheck the whole window until the first active channel clears or time runs out. Logs power and hits.' :
     'Save evidence and try decoders on active channels.';
+  if (!strategy && byId('decoder').value.startsWith('p25')) byId('modeHint').textContent = 'Check a known channel for P25 frames. This scan does not follow trunked calls.';
   byId('dwell').min = strategy ? 20 : 100;
   byId('batch').max = strategy ? 4096 : 128;
   byId('timing').hidden = !timed;
@@ -123,6 +124,10 @@ function showDevices(list) {
   updatePreview();
 }
 byId('editor').oninput = event => {
+  if (event.target.id === 'decoder' && ['p25p1','p25p2','dsd-fme','dmr','nxdn','d-star','ysf','m17'].includes(event.target.value)) {
+    byId('dwell').value = Math.max(2500, Number(byId('dwell').value));
+    byId('step').value = 12.5;
+  }
   if (event.target.id === 'strategy') {
     const quick = Boolean(event.target.value);
     byId('batch').value = quick ? 4096 : 128;
@@ -282,7 +287,7 @@ async function evidence(record) {
     if (selectedAudio) URL.revokeObjectURL(selectedAudio);
   }), element('h2',mhz(record.frequencyHz) + ' MHz'));
   for (const detail of [record.verificationReason, record.identificationSource, record.analysisSummary,
-         record.detectionEvidence, record.lastTranscript]) {
+         record.detectionEvidence, record.signalHint, record.lastTranscript]) {
     if (detail) panel.append(element('p',detail));
   }
   if (record.modelSuggestion?.summary) panel.append(element('p','Model suggestion · '+record.modelSuggestion.summary));
@@ -314,7 +319,7 @@ async function records() {
     const row = element('tr','');
     const cell = element('td','');
     cell.append(button(mhz(record.frequencyHz),() => evidence(record)));
-    const identity = element('td',record.name || record.protocolName || record.modulation || 'Unknown');
+    const identity = element('td',record.name || record.protocolName || record.signalHint || record.modulation || 'Unknown');
     const status = record.identificationVerified ? 'Verified' : record.modelSuggestion ? 'Model suggestion' : record.hits ? 'Unconfirmed' : 'Quiet';
     identity.append(element('div',status,record.identificationVerified ? 'good' : 'muted'));
     row.append(cell,identity,element('td',record.hits+' / '+record.checks),
@@ -343,6 +348,14 @@ byId('refresh').onclick = () => action(async () => {
   showDevices(await api('devices/refresh',{}));
   await refresh();
 });
+byId('decoderPanel').ontoggle = () => {
+  if (!byId('decoderPanel').open) return;
+  action(async () => {
+    const decoders = await api('decoders');
+    byId('decoderList').replaceChildren(...decoders.map(d =>
+      element('div', d.name + ' · ' + (d.installed ? 'Installed' : d.state) + ' · ' + (d.adapterStatus || ''), 'muted')));
+  });
+};
 async function health() {
   const [ai,disk,analysis] = await Promise.all([api('local-ai'),api('storage'),api('analysis')]);
   byId('compute').textContent = 'PC inference · ' + (ai.home.state || 'off') + ' · ' + ai.liveAnalysis.modelSuccess + ' live results · ' + (analysis.pending + (ai.remoteQueue?.pending || 0) + (ai.remoteQueue?.retry || 0)) + ' pending';
